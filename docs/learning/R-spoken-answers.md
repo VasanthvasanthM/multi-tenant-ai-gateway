@@ -908,3 +908,403 @@ And there is **no leak rate in this system**, strictly speaking, because there i
 no queue to drain. `refill-per-second` is the *mirror* of a leak rate: the same
 sustained ceiling, arrived at by handing out permission over time instead of by
 draining a backlog over time.
+
+---
+
+## R5 — Tier 2: how a reworded question still hits
+
+> *"How do you match questions that are not identical?"*
+
+### The problem Tier 1 cannot solve
+
+Tier 1 matches exactly, so one changed character is a miss:
+
+```
+"How do I reset my password?"           -> 6c93c827...
+"how do i reset my password"            -> a different key
+"What's the way to reset a password?"   -> another one
+```
+
+Three people asked the same question; the vendor is paid three times.
+
+### Three steps
+
+**1. Meaning becomes numbers.** An embedding model turns a sentence into 384
+numbers, trained so that similar meanings produce similar numbers.
+`all-MiniLM-L6-v2`, run locally, 384 floats x 4 bytes = **1,536 bytes** a vector.
+Think of a pin on a map with 384 directions instead of two.
+
+**2. Closeness becomes one number.** Cosine similarity: 1.00 identical meaning,
+0.00 unrelated. The vectors are **normalised to length 1**, which turns cosine
+into a plain dot product - no division, no square roots, and it allows the
+faster index.
+
+In SQL this reads oddly:
+
+```sql
+-(embedding <#> CAST(:query AS vector)) AS similarity
+```
+
+`<#>` returns the **negative** inner product so that smaller means closer and it
+behaves like a distance. Get the sign backwards and nothing throws - you simply
+return the **least** similar row every time and the cache looks like it works.
+
+**3. The nearest row is found by an index, not a scan.** Twelve million dot
+products per request is hopeless, so:
+
+```sql
+CREATE INDEX prompt_cache_embedding_hnsw
+    ON prompt_cache USING hnsw (embedding vector_ip_ops)
+    WITH (m = 16, ef_construction = 64);
+```
+
+HNSW is a road network in layers: motorways between distant pins on top, every
+little street at the bottom. Land on the top layer, drive toward the closest
+thing in huge jumps, drop a layer, repeat. A few hundred pins visited instead of
+twelve million. `m = 16` is how many neighbours each pin remembers;
+`ef_construction = 64` is how hard it searches while **building**.
+
+**HNSW is approximate** - it can miss the true nearest neighbour. That is the
+right trade here, because a missed hit costs one vendor call and never returns a
+wrong answer. Measured at **2.24 KiB per entry**, 76% of all index memory on the
+table; the capacity plan guessed 2.30 and was nearly exact, because two of the
+three parts are fixed (1,536 bytes of vector plus m=16 links).
+
+### The four WHERE clauses, each for its own reason
+
+```sql
+WHERE tenant_id       = :tenantId        Acme must never get Globex's answer
+  AND model_id        = :modelId         same question, different model, different answer
+  AND embedding_model = :embeddingModel  scores from two models are not comparable AT ALL
+  AND expires_at      > now()            24 h TTL; stale answers must not win
+ORDER BY embedding <#> CAST(:query AS vector)
+LIMIT 1
+```
+
+The third is the subtle one. Upgrade the embedding model and old rows keep their
+old vectors; comparing a new vector to an old one yields a number that *looks*
+like a similarity and means nothing. Matching on `embedding_model` makes the
+upgrade safe - old rows simply stop being candidates and age out.
+
+### Why the threshold is checked in Java, not SQL
+
+```yaml
+similarity-threshold: 0.95     # the app refuses to boot below 0.90
+```
+
+The query returns the nearest row whatever its score; Java decides. **Near
+misses are data** - a rejected 0.91 tells you what a lower threshold would have
+served, and a SQL filter throws that away before anything can count it. It is
+also what makes **shadow mode** possible: log what the cache would have answered
+without answering it.
+
+### The finding that inverts the intuition
+
+Everyone assumes low threshold = risky, high threshold = safe. Measured pairs
+from the project's own corpus:
+
+```
+0.9987   "Explain requirement demo-...-8-1" vs "...-7-1"   <- WRONG ANSWER
+0.9101   genuine paraphrase, payment methods
+0.8308   genuine paraphrase, resetting a password
+0.7561   the "semantically adjacent" pair the guard was designed to block
+0.5093   genuine paraphrase, business hours
+```
+
+**The wrong answer scores higher than every genuine paraphrase.** There is no
+threshold that admits a real paraphrase and rejects that pair. Raise it to 0.99
+and you reject every paraphrase while keeping the false hit.
+
+Why: cosine similarity on a sentence embedding measures the overall shape of the
+text. Two prompts from one template differing in a single identifier are 98%
+identical text, so **the one token carrying the entire meaning is invisible**.
+
+This is the shape of real API traffic, not a corpus artefact:
+
+```
+"Summarise order 88213"           vs  "Summarise order 88214"
+"What changed in release 4.2.1?"  vs  "... 4.2.2?"
+"Translate this clause for Acme"  vs  "... for Globex"
+```
+
+For all of these a global cosine threshold serves confidently wrong answers, and
+the only visible symptom is a **better hit ratio**. The dashboard improves while
+the product breaks.
+
+**What would fix it, none of it built:** compare the lexical diff and refuse when
+prompts differ only in a numeral or unknown token; or scope the cache per
+template by hashing the prompt with identifiers masked; or default off and opt in
+per route. And note `tier2-enabled: false` is the shipped default - the honest
+position is that Tier 2 is built, measured, and not safe to switch on for
+template traffic.
+
+### The other guard, for a different failure
+
+```java
+private static final int TIER2_MAX_PROMPT_CHARS = 1_000;
+```
+
+The model accepts 256 tokens and **silently truncates** beyond that. Two
+4,000-word documents identical for their first 256 tokens produce the **same**
+vector - similarity 1.0 for unrelated prompts. No threshold can catch it, because
+the distinguishing text was discarded before the comparison.
+
+### Measured costs
+
+```
+embedding a prompt   24-34 ms CPU   (mean 29.7, five runs of 500)   ASSUMED 6 ms
+one vector            1,536 bytes
+HNSW entry            2.24 KiB
+Postgres row          2.19 KiB
+vector search         115-295 ms over 500 rows - unusable, not evidence
+```
+
+The first line turned the embedding fleet from 19 nodes into 94.
+
+### The line
+
+> *"Tier 2 turns a prompt into 384 numbers and finds the nearest stored prompt
+> with an HNSW index. The interesting part is what measuring it showed: for
+> template traffic a HIGHER similarity threshold makes it less safe - false hits
+> score 0.9987, real paraphrases 0.51 to 0.91 - so it ships off by default."*
+
+---
+
+## R6 — Kafka: the three notes and the post box
+
+> *"How do the services talk to each other?"*
+
+### Why not just call them
+
+The gateway could HTTP-call metering, audit and the indexer after each response.
+Then one request depends on four services being up, and the slowest of them sets
+the customer's latency. Four things that **do not need to happen now** would be
+able to fail something that already succeeded.
+
+So the gateway writes notes and walks away.
+
+### What Kafka is, in one picture
+
+A **topic** is an append-only list of messages. Writers append; readers remember
+their own position in it (an **offset**). Messages stay for a retention period
+whether or not anyone has read them.
+
+```
+gateway.usage.v1    [ m1 ][ m2 ][ m3 ][ m4 ][ m5 ...
+                                   ^              ^
+                              metering       the end
+                              is here
+```
+
+That single property - the reader keeps its own place, and the log does not care
+- is what makes a consumer being **down** a non-event. It resumes where it left
+off.
+
+### The five topics
+
+```
+gateway.usage.v1         metering reads  -> usage_ledger, billing
+gateway.audit.v1         audit reads     -> audit_log, retention
+gateway.cache-write.v1   indexer reads   -> fills Tier 2
+gateway.tenant.v1        control-plane publishes tenant changes
+gateway.dead-letter.v1   anything that could not be processed
+```
+
+`.v1` is in the name on purpose: a breaking change to a payload becomes
+`gateway.usage.v2` running alongside, rather than a flag day.
+
+### The partition key is the tenant
+
+A topic is split into partitions for parallelism. **Kafka only guarantees order
+within one partition**, so the key decides what is ordered:
+
+```
+key = tenant id   ->  all of Acme's events land on one partition, in order
+                  ->  different tenants spread across partitions, in parallel
+```
+
+Per-tenant ordering is what billing needs. Global ordering is not needed and
+would cost all the parallelism.
+
+### Producer settings, and what each buys
+
+```
+acks = all                      every replica must have it before it counts as sent
+enable.idempotence = true       a retried send cannot become a duplicate
+retries = MAX_VALUE             with a 120 s delivery timeout as the real bound
+max.in.flight = 5               the highest value idempotence still orders correctly
+linger.ms = 20                  wait 20 ms to batch - throughput for 20 ms of latency
+```
+
+`acks=all` plus idempotence is the pair that matters: without `acks=all` a
+broker can lose an accepted message; without idempotence a retry after a network
+timeout can write it twice.
+
+### Consumer settings, and what each buys
+
+```
+auto.offset.reset = earliest    a new consumer reads the backlog, not just new events
+enable.auto.commit = false      the offset is committed AFTER the work, by hand
+max.poll.records = 100          a bounded batch, so one poll cannot blow the interval
+max.poll.interval.ms = 300000   five minutes of work allowed before the group evicts us
+session.timeout.ms = 45000      how long a silent consumer keeps its partitions
+CooperativeStickyAssignor       rebalance moves only the partitions that must move
+```
+
+`enable.auto.commit = false` is the important one. Auto-commit acknowledges
+events on a timer whether or not they were processed, so a crash loses them
+silently. Committing by hand after the write turns a crash into a **redelivery**,
+which is recoverable.
+
+The assignor matters at scale: the old eager strategy makes every consumer drop
+every partition on each rebalance - a stop-the-world pause whenever one pod
+restarts. Cooperative sticky moves only what must move.
+
+### At-least-once, and the idempotent consumer
+
+Manual commits mean a crash between processing and committing **replays** the
+event. That is normal operation, not an edge case. So every write is built to be
+repeatable:
+
+```sql
+INSERT INTO usage_ledger (...) VALUES (...)
+ON CONFLICT (tenant_id, request_id) DO NOTHING
+```
+
+Second delivery of the same `request_id` writes nothing. Billing stays correct.
+
+**The subtle half, which is the part worth telling:** the hourly rollup is
+incremented **only when the ledger insert actually inserted a row**.
+
+```
+insert -> 1 row   =  first time  -> increment the rollup
+insert -> 0 rows  =  a replay    -> do NOT increment
+```
+
+Incrementing unconditionally would leave the ledger exactly right and the
+aggregate drifting upward on every redelivery - a bug that shows up as a
+customer being over-billed while the detailed rows all look fine.
+
+And the rollup is written with arithmetic in SQL, not read-modify-write:
+
+```sql
+ON CONFLICT (tenant_id, period_hour) DO UPDATE
+   SET requests = usage_rollup.requests + 1, ...
+```
+
+Two consumers handling different events for the same tenant in the same hour
+would otherwise read the same value and one increment would vanish. **The same
+race, and the same fix, as the Lua rate limiter** - let the store do the
+arithmetic under its own lock.
+
+### The dead-letter topic
+
+A message that cannot be processed - malformed JSON, a field that will never
+parse - must not be retried forever, because it will never succeed, and it must
+not be dropped, because it is evidence. It is republished to
+`gateway.dead-letter.v1` with headers recording where it came from:
+
+```
+x-dlq-original-topic / -partition / -offset / -reason
+```
+
+If that publish itself fails, the payload is logged at ERROR, because the log is
+then the only copy outside the original topic.
+
+### The outbox, and the problem it solves
+
+The control-plane has a harder job than the gateway: it must **change the
+database and announce the change**, and those are two different systems.
+
+```
+write tenant to Postgres   OK
+publish to Kafka           crash
+   -> the tenant exists and nobody was told
+
+publish to Kafka           OK
+write tenant to Postgres   crash
+   -> everyone was told about a tenant that does not exist
+```
+
+There is no ordering of two writes to two systems that is safe. The **transactional
+outbox** makes it one write:
+
+```
+BEGIN
+  INSERT INTO tenants ...
+  INSERT INTO control_outbox (topic, partition_key, payload) ...
+COMMIT                      <- one transaction, both or neither
+```
+
+A separate **relay** then reads unpublished rows and sends them. The state can
+be "written but not yet announced", which is recoverable; it can never be
+"announced but not written".
+
+### FOR UPDATE SKIP LOCKED is the whole trick
+
+Several control-plane replicas run the relay at once. A plain
+`SELECT ... WHERE published_at IS NULL` hands every replica the same rows and
+turns one event into N duplicates.
+
+```sql
+SELECT ... WHERE published_at IS NULL AND attempts < :maxAttempts
+ ORDER BY created_at LIMIT :batchSize
+ FOR UPDATE SKIP LOCKED
+```
+
+`FOR UPDATE` locks the rows this replica took. `SKIP LOCKED` makes the others
+**step over** locked rows instead of queueing behind them. Each replica gets a
+disjoint batch, and the relay scales horizontally with **no leader election and
+no distributed lock**. Without `SKIP LOCKED` the replicas serialise and total
+throughput is that of one relay however many run.
+
+It is still at-least-once: a crash between publishing and marking the row
+published republishes it. Accepted deliberately - removing it needs a distributed
+transaction across Postgres and Kafka, and idempotent consumers are cheaper and
+more robust. Every consumer here is built for it.
+
+### Why the gateway does NOT use the outbox
+
+This is the contrast to make, because it looks like an inconsistency and is a
+decision.
+
+The gateway's usage event has **nothing to be consistent with**. There is no
+database write to pair it with - the answer went to the customer over HTTP. An
+outbox would add a Postgres write to the request path to protect a consistency
+property that does not exist. So the gateway publishes fire-and-forget, after the
+response is assembled, and accepts that a pod killed at the wrong microsecond
+loses one usage event.
+
+```
+control-plane    DB write + event must agree   -> outbox
+gateway          nothing to agree with         -> fire and forget
+```
+
+### Two honest gaps
+
+**Nothing writes outbox rows.** `control_outbox` is read by the relay and
+inserted into by exactly one place: `OutboxRelayIT`. The mechanism is built and
+tested; the control-plane does not yet use it in a real flow.
+
+**The relay polls; Debezium would be the production answer** - reading the
+Postgres WAL has no polling latency and no `attempts` column to tune. The poller
+was chosen because it is 200 lines and no extra deployment.
+
+### What changed recently
+
+Until this month **no test used a real Kafka broker** - the consumers were tested
+against mocks, so the wire format was never verified end to end.
+`UsageConsumerKafkaIT` now runs five tests against a real
+`confluentinc/cp-kafka:7.6.1`, which immediately caught two things a mock could
+never have: an invented field that does not exist on `UsageEvent`, and Java field
+names used where the wire names are `v, rid, tid, model, tier, prov, pt, ct, ms,
+at`.
+
+### The line
+
+> *"Three events go to Kafka after the response is already sent, keyed by tenant
+> so each tenant's events stay ordered. Delivery is at-least-once, so every
+> consumer is idempotent - and the detail I would point at is that the hourly
+> rollup is only incremented when the ledger insert actually inserted, because
+> otherwise a redelivery over-bills a customer while every detailed row still
+> looks correct."*
