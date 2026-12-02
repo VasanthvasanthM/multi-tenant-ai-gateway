@@ -36,7 +36,7 @@
 #
 # DEV ONLY, and more so than dev-infra.yaml. The pg_hba that makes this possible
 # lives there - it trusts replication connections from anywhere in the cluster
-# network, which is acceptable for a throwaway laptop cluster behind the chart'''s
+# network, which is acceptable for a throwaway laptop cluster behind the chart's
 # NetworkPolicy and is not acceptable anywhere else.
 # A real deployment uses a Postgres operator - CloudNativePG, Crunchy, or a
 # managed service - which does base backups, failover and certificate rotation

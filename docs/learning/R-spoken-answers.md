@@ -1563,3 +1563,196 @@ to break the moment a second shard went live.
 > to a replica, a stale read that returns a wrong answer cannot. The ring and the
 > zero-downtime migration are tested; sharding beyond one database is not, and I
 > would rather say that than imply it."*
+
+---
+
+## R8 — Resilience: six mechanisms, six different failures
+
+> *"What happens when the model vendor is down?"*
+
+The weak answer is "we retry". Retrying is one mechanism of six, and alone it
+makes several failures worse. The strong answer: **each mechanism answers a
+different failure, and the order they are composed in is the design.**
+
+### The shop that phones an expert
+
+You run a shop. For hard questions you phone an outside expert who charges per
+call. The six mechanisms are six separate rules about those calls.
+
+```
+1. Bulkhead           don't tie up every phone line calling ONE expert
+2. TimeLimiter        hang up after 30 s - silence is worse than a refusal
+3. CircuitBreaker     stop dialling a line that is already failing
+4. Retry              redial once if a call drops. Not five times.
+5. Admission control  only 64 customers inside; turn the 65th away politely
+6. Fail open / closed  per tool: carry on without it, or stop?
+```
+
+### The order
+
+```java
+Retry ( CircuitBreaker ( TimeLimiter ( Bulkhead ( call ) ) ) )
+```
+
+**TimeLimiter inside the CircuitBreaker**, or a timeout is never *recorded* as a
+failure - so a vendor that has stopped answering entirely, the worst case, never
+opens the circuit and every request waits the full 30 s forever.
+
+**Retry outermost**, so a retry re-enters the whole stack: a fresh breaker check,
+a fresh timeout, a fresh permit. Innermost, three attempts would share one
+30-second window and the breaker would count one failure where three happened.
+
+A Reactor detail: *the last `transformDeferred` applied is the outermost*, so the
+code reads in the reverse order of the nesting.
+
+### 1. Bulkhead - 32 permits per vendor
+
+```java
+int perProvider = Math.max(1, properties.limits().maxInFlight() / 2);
+maxConcurrentCalls(perProvider)     // 32, derived from max-in-flight 64
+maxWaitDuration(Duration.ZERO)      // reject now; never queue
+```
+
+Without it, one vendor taking 25 s per call fills all 64 in-flight slots and
+**healthy requests to the other vendor cannot get in**. `ZERO` wait matters: a
+wait for a permit is a queue with a nicer name, and this gateway sheds.
+
+**The bug:** the bulkhead was a hard-coded 64 while `max-in-flight` was 256, so
+the bulkhead fired first and the 256 was decoration. When the measurement brought
+`max-in-flight` down to 64, the bulkhead became **dead code** - 64 requests can
+never need more than 64 permits. Deriving it from `maxInFlight` is what stops the
+two decoupling again. *Two limits that must agree, configured independently, will
+disagree.*
+
+### 2. TimeLimiter - 30 s, and cancel
+
+```java
+timeoutDuration(Duration.ofSeconds(30))
+cancelRunningFuture(true)
+```
+
+TCP without a timeout waits forever, and a vendor that accepts the connection
+then says nothing is worse than one that refuses: a refusal is instant and
+actionable, silence holds a slot indefinitely.
+
+`cancelRunningFuture` is the half people forget - without it you stop *waiting*
+while the call keeps running, so the connection, the memory and the bulkhead
+permit stay held. 30 s rather than 5 because a real completion legitimately takes
+10-20 s. **Streaming has no time limiter at all**, its duration being unbounded
+by definition, which is exactly why streams must be admission-controlled.
+
+### 3. CircuitBreaker - three states
+
+```java
+slidingWindowSize(50)                            minimumNumberOfCalls(10)
+failureRateThreshold(50.0f)                      waitDurationInOpenState(30s)
+slowCallRateThreshold(80.0f)                     permittedNumberOfCallsInHalfOpen(5)
+slowCallDurationThreshold(Duration.ofSeconds(20))
+```
+
+```
+CLOSED      calls pass, failures counted
+OPEN        calls fail INSTANTLY for 30 s - no attempt made
+HALF-OPEN   5 trial calls decide: back to closed, or open again
+```
+
+`minimumNumberOfCalls(10)`: without it the first failure is a 100% failure rate
+and one unlucky request opens the circuit.
+
+`slowCallRateThreshold(80%)` at 20 s is the subtle one. A vendor returning
+`200 OK` after 25 s is **not failing** by any error-rate measure and is still
+unusable - it fills every slot and blows every SLO. Without a slow-call
+threshold, **the most damaging vendor failure is invisible to the breaker.**
+
+### 4. Retry - two attempts, and the predicate does the work
+
+```java
+maxAttempts(2)                        waitDuration(Duration.ofMillis(250))
+retryExceptions(GatewayException.class)
+retryOnException(ResilienceConfig::isRetryable)
+```
+
+Two, not five, because the gateway is already at its concurrency ceiling during
+an incident: five attempts is **5x the load on a system that is already
+failing**, which is how a brownout becomes an outage.
+
+```
+timeout, connection reset, 503   retry - probably transient
+400 bad request                  never - it will fail identically forever
+401 unauthorized                 never - the key is wrong
+429 rate limited                 never - the vendor just said "too much"
+```
+
+Retrying a 429 is the worst item in that list: the vendor says stop, and you
+send more. **A retry is only correct when the next attempt might differ from the
+last.**
+
+### 5. Admission control - 64, measured
+
+```yaml
+max-in-flight: 64      # measured, not chosen
+queue-capacity: 0      # derive from worker count
+```
+
+64 was the highest concurrency measured serving healthily: 271.3 rps at 198 ms
+mean. At 90 the gateway did not plateau, it **collapsed - 347 rps to 55 rps** -
+and the mechanism is the interesting part: a queue deeper than the 500 ms Redis
+timeout turns **every Tier-1 lookup into a paid upstream call**, so the cheap
+path disappears exactly when it is needed and the extra load deepens the queue.
+
+`doFinally`, not `doOnTerminate`: the permit must be released on cancellation
+too, which happens every time a client disconnects. Miss it and the pod leaks a
+permit per dropped connection and slowly strangles itself.
+
+**The bug:** streams were exempt until 2026-11-16, which was backwards. A stream
+is the longest-lived request shape there is - it deliberately has no time limiter
+- so the requests holding a pod's resources longest were the only ones that could
+not be shed, and a burst of them could fill a pod **without the in-flight count
+ever moving.**
+
+### 6. Fail open or fail closed - the judgement call
+
+| dependency | down means | why |
+|---|---|---|
+| Redis cache | **fail open**, treat as a miss | the cache saves money, so losing it costs money not uptime |
+| Redis rate limiter | **fail open** (configurable) | a limiter outage must not take the product down |
+| Redis API keys | **fail CLOSED** | "Redis is down, so let everyone in" has no acceptable reading |
+| Postgres Tier 2 | fail open, a miss | same as Tier 1 |
+| Kafka | fail open, fire and forget | the answer already went to the customer |
+| replica lagging | fail over to the primary | measured: 1.073 s tripped it |
+| migration state stale > 60 s | fail open to the ring | a stuck pause blocks a paying customer forever |
+
+> **Fail open for a cost optimisation. Fail closed for a security control.**
+> Knowing which one you have is the actual skill.
+
+The same Redis outage makes the cache return a miss and makes authentication
+reject everything, and both choices are written down next to their reasoning.
+
+### The seventh thing, which is not a failure mechanism
+
+**Shadow mode.** Tier 2 computes the match, logs what it *would* have served, and
+serves the upstream answer anyway - safety evidence for a risky feature at zero
+risk to customers. It is how the inverted-threshold finding in R5 was discovered:
+the dangerous matches appeared in the shadow log before they could reach a user.
+
+### Measured, and not
+
+```
+MEASURED      64 is the ceiling; 90 collapses 347 rps -> 55 rps
+MEASURED      replica failover fires at 1.073 s of real lag and recovers unaided
+MEASURED      a write to a standby fails read-only
+
+NOT MEASURED  the circuit breaker opening against a real failing vendor - its
+              thresholds are reasoned and stub-tested, never driven by an outage
+NOT MEASURED  bulkhead isolation with two vendors, one slow
+```
+
+### The line
+
+> *"Six mechanisms, each for a different failure, composed as Retry outside
+> CircuitBreaker outside TimeLimiter outside Bulkhead - the limiter has to be
+> inside the breaker or a vendor that stops answering never opens the circuit.
+> The part I would actually talk about is fail-open versus fail-closed: the same
+> Redis outage makes the cache return a miss and makes authentication reject
+> everything, because one is a cost optimisation and the other is a security
+> control."*
