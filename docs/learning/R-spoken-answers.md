@@ -22,8 +22,8 @@ So the gateway sits in front of any OpenAI-compatible provider and answers
 repeats from cache. Tier 1 is an exact hash match in Redis — 2 to 5 ms. Tier 2
 is a semantic match in pgvector, so a *reworded* question still hits.
 
-**81.8% of requests never reach a vendor.** I measured one pod at 271 requests a
-second and scaled that to a fleet for two billion requests a day.
+**69.6% of requests never reach a vendor** - measured, on one pod, at 271
+requests a second, and I scaled that to a fleet for two billion a day.
 
 The part I would want to talk about is what measuring it honestly turned up —
 including a cache failure mode where raising the similarity threshold makes it
@@ -33,7 +33,13 @@ including a cache failure mode where raising the similarity threshold makes it
 
 - **What it is, not how it is built.** No framework names in the first sentence.
 - **The problem is concrete.** Five thousand times for one answer, not "costs are high".
-- **One number.** `81.8%` is the whole value proposition. Four numbers and they remember none.
+- **One number.** `69.6%` is the whole value proposition. Four numbers and they remember none.
+- **And it is the MEASURED one.** An earlier draft of this pitch led with 81.8%,
+  which is 69.6% plus an *assumed* 40% Tier-2 hit rate on the remainder. That
+  number appears nowhere in the repo, cannot be traced to a run, and describes a
+  configuration that ships disabled. See R9: a figure that sounds precise and has
+  no run behind it is the most dangerous kind, and leading with one invites the
+  one question you cannot answer.
 - **It hands over the next question.** The threshold line is counter-intuitive, so they ask —
   and it is the strongest story. The pitch is a menu.
 

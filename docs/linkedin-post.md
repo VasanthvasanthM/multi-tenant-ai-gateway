@@ -22,19 +22,23 @@ figure. Positive throughout: the 0.9987 finding is framed as a safety mechanism
 shipped, which is what it is.
 
 > **I built a multi-tenant AI gateway designed to serve billions of requests a
-> day — and it answers 4 out of 5 of them without ever calling a model vendor.**
+> day — and it answers 7 out of 10 of them without ever calling a model vendor.**
 >
 > Most production LLM traffic is the same questions asked over and over. So I
 > built a cache that catches them twice:
 >
-> **Tier 1** — exact match in Redis. **2–5 ms**, catches 69.6% of traffic.
+> **Tier 1** — exact match in Redis. **2–5 ms**, and this is the measured one:
+> **69.6%** of traffic, held across 1, 2 and 3 pods.
 > **Tier 2** — semantic match in PostgreSQL + pgvector, so *"how do I cancel my
 > subscription"* is answered by *"steps to cancel my subscription"*.
-> 384-dimension embeddings, HNSW index, running in-process so it costs ~6 ms
-> instead of the 50–300 ms a hosted embedding API would.
+> 384-dimension embeddings, HNSW index, in-process.
 >
-> **81.8% of requests never reach a vendor.** At two billion requests a day,
-> that is ~**1.39 billion model calls a day that simply do not happen.**
+> **69.6% of requests never reach a vendor.** At two billion requests a day that
+> is ~**1.39 billion model calls a day that simply do not happen.**
+>
+> Tier 2 would take it to a projected 81.8% — if its assumed 40% hit rate holds,
+> which I have not measured, and it ships **disabled** for a reason further down
+> this post. So the number above is the one with evidence behind it.
 >
 > ---
 >
