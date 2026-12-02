@@ -1,0 +1,248 @@
+# =============================================================================
+# A SECOND shard and a STREAMING REPLICA, for a local cluster.
+#
+#   kubectl apply -f deploy/k8s/dev-infra.yaml          # shard-0 primary + redis
+#   kubectl apply -f deploy/k8s/dev-infra-sharded.yaml  # shard-1 + shard-0's replica
+#
+# Why this file exists separately
+# -------------------------------
+# dev-infra.yaml deploys one Postgres, which is all an unsharded gateway needs.
+# Sharding and replication were therefore proven only in integration tests -
+# TwoShardRoutingIT and ReplicaReadIT - and never in the cluster, because the
+# cluster had nothing to route to and nothing to read from.
+#
+# Apply this and the topology becomes:
+#
+#   postgres                  shard-0 primary   (from dev-infra.yaml)
+#   postgres-replica          shard-0 standby   streaming from the above
+#   postgres-shard-1          shard-1 primary
+#
+# then point the gateway at it:
+#
+#   gateway:
+#     sharding:
+#       shards:
+#         - id: shard-0
+#           url: r2dbc:postgresql://aigw:pw@postgres:5432/aigw
+#           replica-urls:
+#             - r2dbc:postgresql://aigw:pw@postgres-replica:5432/aigw
+#         - id: shard-1
+#           url: r2dbc:postgresql://aigw:pw@postgres-shard-1:5432/aigw
+#
+# RESOURCES: this adds two more Postgres pods to a laptop cluster. Each requests
+# 192Mi, so the three together request well over half a gigabyte before the
+# services start. On a machine that is already running the gateway, Redis and
+# Kafka, expect to raise the k3d node's memory or to stop Kafka first.
+#
+# DEV ONLY, and more so than dev-infra.yaml. The pg_hba below trusts replication
+# connections from anywhere in the cluster network, which is acceptable for a
+# throwaway cluster behind a NetworkPolicy and is not acceptable anywhere else.
+# A real deployment uses a Postgres operator - CloudNativePG, Crunchy, or a
+# managed service - which does base backups, failover and certificate rotation
+# properly, none of which belongs in a hand-written manifest.
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aigw-postgres-hba
+  labels: { app.kubernetes.io/part-of: ai-gateway, ai-gateway.io/scope: dev-infra }
+data:
+  # The official image appends only "host all all all <method>" to the pg_hba it
+  # generates, and a REPLICATION connection does not match the database name
+  # "all" - so pg_basebackup against an unmodified image fails with
+  # "no pg_hba.conf entry for replication connection". That one missing line is
+  # the whole reason this ConfigMap exists.
+  pg_hba.conf: |
+    local   all         all                       trust
+    host    all         all         0.0.0.0/0     scram-sha-256
+    host    all         all         ::0/0         scram-sha-256
+    host    replication all         0.0.0.0/0     trust
+    host    replication all         ::0/0         trust
+---
+# -----------------------------------------------------------------------------
+# shard-1: a second, independent primary.
+#
+# Same image, same database name, same secret. Nothing distinguishes it from
+# shard-0 except its Service name - which is the point: a shard is not a special
+# kind of database, it is another one of the same kind.
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-shard-1
+  labels: { app.kubernetes.io/part-of: ai-gateway, ai-gateway.io/scope: dev-infra }
+spec:
+  selector: { app: postgres-shard-1 }
+  ports: [{ port: 5432, targetPort: 5432 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-shard-1
+  labels: { app.kubernetes.io/part-of: ai-gateway, ai-gateway.io/scope: dev-infra }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: postgres-shard-1 } }
+  template:
+    metadata:
+      labels: { app: postgres-shard-1 }
+    spec:
+      containers:
+        - name: postgres
+          image: pgvector/pgvector:0.8.7-pg17-trixie
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POSTGRES_DB
+              value: aigw
+            - name: POSTGRES_USER
+              valueFrom: { secretKeyRef: { name: aigw-postgres, key: username } }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: aigw-postgres, key: password } }
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports: [{ containerPort: 5432 }]
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "aigw", "-d", "aigw"] }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 20
+          resources:
+            requests: { memory: 192Mi, cpu: 100m }
+            limits: { memory: 512Mi }
+          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
+      volumes: [{ name: data, emptyDir: {} }]
+---
+# -----------------------------------------------------------------------------
+# shard-0's streaming replica.
+#
+# An initContainer clones the primary with pg_basebackup -R, which writes
+# standby.signal and primary_conninfo into the copied data directory. That is
+# what makes the main container start as a STANDBY rather than as a third
+# primary - the distinction ReplicaReadIT asserts with pg_is_in_recovery().
+#
+# It is NOT an initdb. A standby must begin from a byte-identical copy of the
+# primary plus the WAL position the copy was taken at; a fresh initdb would
+# produce a database with a different system identifier that can never stream
+# from this primary.
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-replica
+  labels: { app.kubernetes.io/part-of: ai-gateway, ai-gateway.io/scope: dev-infra }
+spec:
+  selector: { app: postgres-replica }
+  ports: [{ port: 5432, targetPort: 5432 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-replica
+  labels: { app.kubernetes.io/part-of: ai-gateway, ai-gateway.io/scope: dev-infra }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: postgres-replica } }
+  template:
+    metadata:
+      labels: { app: postgres-replica }
+    spec:
+      # 999 is the postgres uid in the official images. Without this the
+      # initContainer writes a data directory owned by root, and the main
+      # container - which drops to postgres - cannot read it, failing with
+      # "data directory has invalid permissions" rather than anything that
+      # points at ownership.
+      securityContext:
+        fsGroup: 999
+      initContainers:
+        - name: basebackup
+          image: pgvector/pgvector:0.8.7-pg17-trixie
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 999
+            runAsGroup: 999
+          # -w: never prompt for a password. Without it a missing pg_hba entry
+          # hangs the init forever waiting on a terminal that does not exist,
+          # which looks like a slow clone rather than a refused connection.
+          #
+          # The directory is emptied first so a restarted pod re-clones rather
+          # than failing on a non-empty target - this is a cache-tier dev
+          # cluster, and re-cloning is cheaper than reasoning about a partial
+          # copy.
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              rm -rf /var/lib/postgresql/data/pgdata
+              pg_basebackup -h postgres -p 5432 -U aigw \
+                -D /var/lib/postgresql/data/pgdata -Fp -Xs -R -w -P
+              chmod 0700 /var/lib/postgresql/data/pgdata
+          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
+      containers:
+        - name: postgres
+          image: pgvector/pgvector:0.8.7-pg17-trixie
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports: [{ containerPort: 5432 }]
+          # A standby serves read-only queries, so pg_isready reports ready as
+          # soon as it has replayed enough WAL to accept connections. The query
+          # the gateway sends is a SELECT, which is exactly what this proves.
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "aigw", "-d", "aigw"] }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 30
+          resources:
+            requests: { memory: 192Mi, cpu: 100m }
+            limits: { memory: 512Mi }
+          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
+      volumes: [{ name: data, emptyDir: {} }]
+---
+# -----------------------------------------------------------------------------
+# The primary has to be told to keep WAL for a standby and to allow replication
+# connections. This patches the Deployment from dev-infra.yaml rather than
+# duplicating it, so the two files cannot drift.
+#
+#   kubectl patch deployment postgres --patch-file deploy/k8s/dev-infra-sharded.yaml \
+#     --type strategic -o yaml --dry-run=client   # inspect first
+#
+# Applying this document directly replaces the container's command and mounts
+# the pg_hba above. wal_level=replica is the setting that makes a standby
+# possible at all; max_wal_senders bounds how many may stream.
+# -----------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  labels: { app.kubernetes.io/part-of: ai-gateway, ai-gateway.io/scope: dev-infra }
+spec:
+  template:
+    spec:
+      containers:
+        - name: postgres
+          args:
+            - postgres
+            - -c
+            - hba_file=/etc/postgresql/pg_hba.conf
+            - -c
+            - wal_level=replica
+            - -c
+            - max_wal_senders=4
+            - -c
+            - max_replication_slots=4
+            - -c
+            - hot_standby=on
+            - -c
+            - listen_addresses=*
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: hba, mountPath: /etc/postgresql, readOnly: true }
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: hba
+          configMap:
+            name: aigw-postgres-hba
+            items: [{ key: pg_hba.conf, path: pg_hba.conf }]

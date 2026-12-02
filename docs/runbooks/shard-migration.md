@@ -413,8 +413,48 @@ It is a cache. Dropping it costs one day of extra provider calls as it refills,
 and copying 1,536 bytes of vector per row to avoid that is the wrong trade. The
 new shard finds nothing, reports a miss, goes upstream, and stores the answer.
 
-`--include-cache` overrides it if you want the hit ratio preserved across the
-cutover.
+### If you do want the cache carried across
+
+Use `TenantMigrationTool`, **not** `--include-cache`, which is now refused.
+
+```bash
+export PGPASSWORD_FROM=...  PGPASSWORD_TO=...
+java -cp gateway.jar io.vasanth.gateway.shard.TenantMigrationTool      --tenant acme      --from jdbc:postgresql://pg-shard-1:5432/aigw      --to   jdbc:postgresql://pg-shard-4:5432/aigw      --user aigw --mode both
+```
+
+`--include-cache` was wrong in exactly the situation this procedure recommends,
+and the defect is worth understanding because its root cause produced three
+separate bugs.
+
+`prompt_cache`'s primary key is `(tenant_id, id)` and `id` is a **BIGSERIAL - a
+per-shard sequence**. With dual-write on, the target has already assigned its own
+ids 1..N to the rows arriving live. The source is about to send ids 1..M. They
+collide, `ON CONFLICT DO NOTHING` skips each collision, and **those source rows
+are never copied** - so the verify fails and no retry can repair it, because the
+conflicting row is present and wrong. Recovering means `reset-target`, which
+empties the target and throws away the dual-written rows the whole procedure
+exists to preserve.
+
+The same root cause - *an id that means a different row on each shard* - also
+broke the Tier-2 hit counter, which was dual-written by `id` and therefore
+incremented an unrelated row on the target. Both are fixed by using
+`cache_key`, which identifies the same logical row on every shard.
+
+`TenantMigrationTool` therefore:
+
+- dedupes on `(tenant_id, cache_key)` inside the INSERT, so a row the dual-write
+  already placed is skipped rather than duplicated - and `prompt_cache` has only a
+  **non-unique** index there, so `ON CONFLICT` is not even available;
+- lets the target assign its own `id`, rather than carrying a meaningless one over;
+- carries `created_at` across unchanged, because re-stamping it with `now()` would
+  make every migrated row look brand new and immune to both the TTL sweep and the
+  indexer's age-based eviction;
+- excludes `hit_count` and `last_hit_at` from its checksum, because they move on
+  their own while traffic is served and would make every verification of a live
+  tenant fail;
+- sums per-row hashes rather than `md5(string_agg(...))`, which needs no ORDER BY
+  and constant memory instead of one string holding every row - at 12 million rows
+  the aggregate form is hundreds of megabytes on the database server.
 
 ---
 

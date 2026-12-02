@@ -23,8 +23,9 @@
 #     it must be run first - see docs/runbooks/shard-migration.md.
 #   - It does not copy `prompt_cache`. That is a cache: dropping it costs one
 #     day of extra provider calls as it refills, and copying several KiB of
-#     vector per row to save that is the wrong trade. Pass --include-cache to
-#     override.
+#     vector per row to save that is the wrong trade. If you do need the cache
+#     carried across, use TenantMigrationTool - NOT --include-cache, which is
+#     refused for a reason the flag's handler spells out.
 #   - Writes arriving DURING the copy are handled two ways, and `dual-write` is the
 #     one to reach for:
 #
@@ -102,8 +103,34 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# --include-cache is REFUSED, and the reason is a defect rather than a preference.
+#
+# The copy below is `SELECT *` into a temp table, then INSERT ... ON CONFLICT DO
+# NOTHING. For usage_ledger and audit_log that is exactly right: their keys are
+# (tenant_id, request_id) and (occurred_at, tenant_id, request_id), which mean the
+# same thing on both shards.
+#
+# prompt_cache's primary key is (tenant_id, id), and `id` is a BIGSERIAL - a
+# PER-SHARD sequence. Both shards start at 1, so the target's own dual-written
+# rows already occupy ids the source is about to send. Each collision is silently
+# skipped by ON CONFLICT DO NOTHING, so those source rows are never copied, the
+# verify fails, and a retry cannot repair it - which is what `reset-target` exists
+# for and why it would undo the dual-write this procedure depends on.
+#
+# TenantMigrationTool dedupes on (tenant_id, cache_key) instead - the key that
+# means the same row on both shards - and lets the target assign its own ids.
 if [ "$INCLUDE_CACHE" = 1 ]; then
-  TABLES+=("${CACHE_TABLES[@]}")
+  die "--include-cache is not supported: prompt_cache is keyed by a per-shard
+     BIGSERIAL, so this copy's ON CONFLICT silently skips source rows whose id a
+     dual-written target row already holds. Use the cache-aware tool instead:
+
+       export PGPASSWORD_FROM=... PGPASSWORD_TO=...
+       java -cp gateway.jar io.vasanth.gateway.shard.TenantMigrationTool \
+            --tenant $TENANT --from <jdbc-url> --to <jdbc-url> \
+            --user aigw --mode both
+
+     It dedupes on (tenant_id, cache_key), is idempotent against rows the
+     dual-write has already placed, and verifies with a content checksum."
 fi
 
 command -v psql >/dev/null 2>&1 || die "psql is not on PATH"

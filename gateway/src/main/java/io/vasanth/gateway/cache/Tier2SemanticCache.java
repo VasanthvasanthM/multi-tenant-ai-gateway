@@ -115,12 +115,34 @@ public class Tier2SemanticCache {
                 :createdAt, :expiresAt)
             """;
 
+    /**
+     * Increments a row's popularity counter.
+     *
+     * <h2>Matched on cache_key, not on id</h2>
+     *
+     * <p>This matched {@code id} until 2026-12-02, and that was wrong in exactly one
+     * situation: a dual-write migration. {@code id} is {@code BIGSERIAL}, so it comes from
+     * a per-shard sequence - the source shard's row 4,217 and the target shard's row 4,217
+     * are unrelated rows. The counter update is issued to BOTH shards with the id that came
+     * back from the source, so on the target it incremented whichever row happened to hold
+     * that id. Since both sequences start at 1, that collision is the normal case rather
+     * than a rare one.
+     *
+     * <p>The damage is not a wrong answer - it is a corrupted eviction order on the shard
+     * being migrated to, which is precisely what dual-writing this counter was added to
+     * protect. {@code cache_key} is stable across shards and indexed by
+     * {@code prompt_cache_key}, so matching on it is both correct and cheap.
+     *
+     * <p>It can now update more than one row, because {@code (tenant_id, cache_key)} is not
+     * unique - two concurrent misses can store the same prompt twice. Incrementing both is
+     * the better answer for an eviction ordering anyway.
+     */
     private static final String RECORD_HIT_SQL = """
             UPDATE prompt_cache
                SET hit_count = hit_count + 1,
                    last_hit_at = now()
              WHERE tenant_id = :tenantId
-               AND id = :id
+               AND cache_key = :cacheKey
             """;
 
     /**
@@ -295,7 +317,7 @@ public class Tier2SemanticCache {
         }
 
         hits.increment();
-        recordHit(tenant, candidate.cacheKey, candidate.id).subscribe();
+        recordHit(tenant, candidate.cacheKey).subscribe();
         return Mono.just(candidate.toResponse(elapsed));
     }
 
@@ -357,7 +379,7 @@ public class Tier2SemanticCache {
                 .then();
     }
 
-    private Mono<Void> recordHit(TenantId tenant, String cacheKey, long id) {
+    private Mono<Void> recordHit(TenantId tenant, String cacheKey) {
         // Bucketed by the row's OWN cache key, which the query now returns. Writes bucket
         // on exactly that value, so this lands on the shard the row lives on even for a
         // sub-sharded whale whose read fanned out across buckets.
@@ -373,7 +395,7 @@ public class Tier2SemanticCache {
         return Flux.fromIterable(database.forWriteBucketAll(tenant, cacheKey))
                 .concatMap(client -> client.sql(RECORD_HIT_SQL)
                         .bind("tenantId", tenant.value())
-                        .bind("id", id)
+                        .bind("cacheKey", cacheKey)
                         .fetch()
                         .rowsUpdated())
                 .onErrorResume(error -> {
