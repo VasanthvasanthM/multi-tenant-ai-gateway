@@ -62,7 +62,7 @@ has no headroom for a node failure or a traffic spike.
 | **Redis** | `r7g.4xlarge` | 16 / 128 GiB | **8** (4+4) | memory-bound: 381 GiB / 96 usable |
 | **PostgreSQL** | `r7g.8xlarge` | 32 / 256 GiB | **12** (4 shards x 3) | the 439 GiB HNSW index must stay in RAM |
 | **Kafka** | `m7i.2xlarge` | 8 / 32 GiB | **9** | disk throughput: 625 MiB/s / ~100 MiB/s |
-| **consumers** | 1 vCPU each | - | **47 pods** | metering 19, audit 19, indexer 6, control-plane 3 |
+| **consumers** | 1 vCPU each | - | **47 pods** | metering 19, audit 19, indexer 6, control-plane 3 - **and this row is wrong, see A46**: measured at 85 events/s per partition stream, 19 pods would need to do 4,873/s each |
 
 ```
 total nodes   39 + 19 + 8 + 12 + 9        =  87
