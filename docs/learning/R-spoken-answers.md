@@ -1308,3 +1308,258 @@ at`.
 > rollup is only incremented when the ledger insert actually inserted, because
 > otherwise a redelivery over-bills a customer while every detailed row still
 > looks correct."*
+
+---
+
+## R7 — PostgreSQL: sharding, partitioning, replicas
+
+> *"How does this scale past one database?"*
+
+These three get confused constantly, so separate them first:
+
+```
+PARTITIONING   one database, one table split into many tables   -> faster queries,
+                                                                   cheap retention drops
+SHARDING       many databases, each holding some tenants        -> more capacity
+REPLICAS       copies of one database                           -> survive failure,
+                                                                   spread reads
+```
+
+Different problems, different mechanisms, each usable without the others.
+
+### Partitioning: one table becomes many
+
+```sql
+CREATE TABLE prompt_cache (...) PARTITION BY HASH (tenant_id);
+```
+
+Eight physical tables, one name to query. `WHERE tenant_id = 'acme'` touches
+exactly one of them and never opens the other seven - **partition pruning**, which
+is the whole benefit.
+
+```
+prompt_cache    PARTITION BY HASH  (tenant_id)   -> 8
+usage_ledger    PARTITION BY HASH  (tenant_id)   -> 4
+audit_log       PARTITION BY RANGE (occurred_at) -> one per quarter + DEFAULT
+```
+
+**Hash when you want even spread. Range when you want to drop old data by the
+calendar.** The audit log is range-partitioned because retention is the
+requirement, not speed:
+
+```sql
+DROP TABLE audit_log_2025_q1;    -- instant: one file unlinked
+DELETE FROM audit_log WHERE occurred_at < '2026-01-01';   -- hours, then VACUUM FULL
+```
+
+**The thing that bit me.** Those quarterly partitions are pre-created and run out
+on **2027-04-01**. After that every row lands in `DEFAULT`, which keeps working
+and quietly becomes one giant unpartitioned table nothing can drop cheaply. No
+error, no alert - a slow slide back into the problem partitioning solved. Logged;
+the fix is a job that creates next quarter's partition.
+
+**And one that surprised me while measuring.** On a partitioned parent,
+`pg_total_relation_size('prompt_cache')` reports the parent's own size, and the
+parent holds no rows - my first storage benchmark reported a **negative**
+bytes-per-row. The correct form sums the children:
+
+```sql
+SELECT SUM(pg_table_size(c.oid)) FROM pg_class c JOIN pg_namespace n ...
+ WHERE c.relkind = 'r' AND c.relname LIKE 'prompt_cache%'
+```
+
+Worth telling, because partitioning changes how you *observe* a system, not only
+how it stores data.
+
+### Sharding: one database becomes many
+
+The naive scheme works until you add a shard:
+
+```
+4 shards:  hash('acme') % 4 = 2    -> shard 2
+5 shards:  hash('acme') % 5 = 1    -> shard 1    moved
+```
+
+Change the divisor and **~80% of tenants** map somewhere new. That is not a
+migration, it is an outage.
+
+**Consistent hashing** puts shards and tenants on a circle of 0..2^64; a tenant
+belongs to the first shard clockwise from its own position. Add a shard and it
+takes over only the arc immediately behind it:
+
+```
+4 -> 5 shards     modulo:          ~80% of tenants move
+                  consistent hash: ~20%   (the 1/5 the new shard now owns)
+```
+
+Adding the n-th shard moves about **1/n** of the data. That is the entire reason
+the structure exists.
+
+**150 virtual nodes per shard**, because one point per shard gives wildly uneven
+arcs - one shard could own 40% of the circle by luck. 150 small arcs average out
+to within a few percent of even.
+
+```java
+TreeMap.ceilingEntry(hash)   // the first shard clockwise
+   ... or firstEntry()       // wrap past 2^64 - the line people forget
+```
+
+A `TreeMap` *is* the circle and `ceilingEntry` *is* clockwise. The hash is
+**MurmurHash3, seed 0x9747b28c** - not cryptographic, because nothing here is
+adversarial and Murmur is much faster with excellent distribution. The seed is
+fixed forever: change it and every tenant moves, which is the exact catastrophe
+consistent hashing exists to prevent.
+
+### Moving a tenant with no downtime
+
+Three states in a Redis hash, so every pod sees the same thing:
+
+```
+(nothing)            normal - the ring decides
+pause                reject this tenant's writes, 503 tenant_migrating
+dual:<from>:<to>     write BOTH shards, read only <from>
+```
+
+```
+1. flip to dual:shard-1:shard-4    writes go to both; reads still shard-1
+2. copy the backlog 1 -> 4          nothing moves under you: every new write
+                                    already lands in both
+3. verify the two agree
+4. clear the state                  the ring routes to shard-4; reads follow
+```
+
+Two rails that matter:
+
+```java
+MAX_STALENESS = 60s   // state older than a minute -> FAIL OPEN to the ring, so a
+                      // stuck flag cannot freeze a tenant's writes forever
+if (from.equals(to))  // refused at construction: always a typo, and it would
+                      // double-write every row
+```
+
+Failing open is the interesting choice: a stale *pause* is worse than an
+unpaused migration, because one blocks a tenant indefinitely and the other risks
+an inconsistency the verification step catches.
+
+### Replicas: copies of the same data
+
+```
+writes -> PRIMARY --streaming WAL--> REPLICA, REPLICA <- reads
+```
+
+Buys survival (promote a replica) and read capacity (reads stop competing with
+writes). The hard part is **lag**: a replica is always slightly behind.
+
+```
+1. write a new cache entry to the PRIMARY
+2. look it up on a REPLICA immediately
+3. not there yet
+4. call the vendor again, and pay again
+```
+
+So the rule is per query, not per service:
+
+```
+writes                 -> primary, always
+read-after-write       -> primary (you just wrote it; you must see it)
+ordinary cache lookups -> replica (a stale miss costs money, not correctness)
+```
+
+> The question is never "can this go to a replica?" but **"what does this query
+> do if it reads data five seconds old?"** Wrong result -> primary. Slightly more
+> money -> replica.
+
+Which is why Tier-1 and Tier-2 lookups may use replicas and the budget check may
+not: a stale quota read lets a tenant overspend.
+
+**The bug worth telling.** `ReplicaLagMonitor` measured lag and published a
+gauge, and nothing ever called its `start()`. The gauge read a healthy **0.0
+seconds of lag, forever** - which is strictly worse than no metric, because a
+missing metric gets noticed and a reassuring one does not. Fixed with
+`@PostConstruct`. And the identical bug existed a second time, in the control
+plane's quota reconciler: written, unit-tested, wired as a bean, never started,
+so every tenant silently kept the gateway's default budget.
+
+> One instance is a mistake. Two is a pattern: **a lifecycle that depends on
+> somebody remembering to call a method is not a lifecycle.**
+
+### How the three fit together
+
+```
+                 the consistent-hash ring
+                ┌──────────┴──────────┐
+         shard-0                    shard-1       SHARDING: capacity
+            │                          │
+     ┌──────┴──────┐            ┌──────┴──────┐
+  primary      replica       primary      replica  REPLICAS: survival + reads
+     │                          │
+ 8 hash partitions        8 hash partitions        PARTITIONING: speed + drops
+```
+
+### What is proven, and what is not
+
+```
+PROVEN      the ring - 67 known-answer hash tests, rebalancing tests showing
+            ~1/n movement, the migration CLI, dual-write, the lateral-move guard
+PROVEN      partitioning - running, measured, and it broke the first storage
+            benchmark, which is how I know it is real
+
+PROVEN      sharding across two real databases - TwoShardRoutingIT, 8 tests
+PROVEN      replicas - ReplicaReadIT, 6 tests against a real streaming standby
+```
+
+Both of those were "NOT PROVEN" until 2026-12-02, and the wording was exact: the
+ring had 67 hash tests and a dual-write implementation, and every one of them ran
+against a `TreeMap` with one Postgres deployed. Two integration tests closed it.
+
+**Two databases** (`TwoShardRoutingIT`). Each container announces its own identity
+in a `whoami` table, so a routed client can be asked *which physical server am I
+talking to* and the answer compared with the ring's prediction. What it
+establishes:
+
+```
+the two containers are genuinely distinct      a row written to one is absent from the other
+a routed write lands where the ring said       and in NO other database
+both shards actually receive tenants           20 tenants, both non-empty, totalling 20
+the routed client IS the predicted server      whoami matches shardOf()
+shards are isolated                            a read for a tenant owned elsewhere finds nothing
+dual-write reaches BOTH real databases          and reads still come from the SOURCE
+clearing the migration state restores the ring
+an unbacked shard is refused at construction
+```
+
+**A real standby** (`ReplicaReadIT`). A primary with `wal_level=replica`, then
+`pg_basebackup -R` against it to build an actual streaming standby - not a second
+primary, which is the easy way to fake this test. `pg_is_in_recovery()` is the
+server's own answer and is what distinguishes the two.
+
+```
+MEASURED   row visible on the standby after      96.5 ms
+MEASURED   lag on a healthy standby               0.263 s
+MEASURED   lag with replay paused                 1.073 s  -> reads failed over to the primary
+MEASURED   lag after resume                       0.868 s  -> reads returned to the standby
+```
+
+The failover half is the one worth describing: `pg_wal_replay_pause()` on the
+standby while writes keep arriving on the primary is exactly what a struggling
+replica looks like, and it drove `ReplicaLagMonitor` past its threshold, which
+sent `forRead` to the primary, which then came back on its own once replay
+resumed. No human, no restart.
+
+And a write to the standby fails with a read-only error, which is why `forWrite`
+never returns a replica: the failure mode is not subtle corruption, it is every
+write failing loudly.
+
+And a gap worth volunteering: **metering and audit do not route by shard.** The
+gateway does. Those two write to a single database and would be the first thing
+to break the moment a second shard went live.
+
+### The line
+
+> *"Partitioning is one database, one table split for query speed and cheap
+> retention drops. Sharding is many databases with a consistent-hash ring, so
+> adding the n-th shard moves 1/n of the data instead of 80% of it. Replicas are
+> copies, and the rule there is per query: a stale read that costs money can go
+> to a replica, a stale read that returns a wrong answer cannot. The ring and the
+> zero-downtime migration are tested; sharding beyond one database is not, and I
+> would rather say that than imply it."*

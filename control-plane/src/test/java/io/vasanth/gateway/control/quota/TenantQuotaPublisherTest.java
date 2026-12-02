@@ -83,7 +83,9 @@ class TenantQuotaPublisherTest {
                 ? Flux.error(new IllegalStateException("database down"))
                 : Flux.fromIterable(rows));
 
-        publisher = new TenantQuotaPublisher(db, redis, meters);
+        // reconcile disabled: these tests drive reconcile() directly, and a background
+        // loop would race their assertions.
+        publisher = new TenantQuotaPublisher(db, redis, meters, false);
     }
 
     private double counter(String name) {
