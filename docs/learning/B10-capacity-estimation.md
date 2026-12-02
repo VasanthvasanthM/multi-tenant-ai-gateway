@@ -314,5 +314,81 @@ customer traffic - it is a property of the workload, not of the code.
 
 ---
 
+# Bandwidth, which this plan did not have
+
+Every section above sizes **CPU, RAM and disk**. None of them sized the network,
+and the omission was not visible because the one bandwidth figure that did appear
+- Kafka's 208 MiB/s - was derived for *disk* throughput and then quietly read as
+though it covered the network too.
+
+Derived below from the **measured** entry sizes, at peak (92,593 rps, 28,148 of
+them missing Tier 1 at the measured 0.696 ratio, 2,315 distinct prompts/s):
+
+```
+                                        MiB/s     Gbps
+clients  -> gateway (in)                  90.4     0.76
+gateway  -> clients (out)                 45.2     0.38
+gateway  -> vendors (out)                 27.5     0.23
+vendors  -> gateway (in)                  13.7     0.12
+
+Redis reads   1 GET per request           54.2     0.45
+Redis writes  1 SET per miss              16.5     0.14
+Redis rate-limit script                    9.0     0.08
+
+PG reads      1 row per Tier-1 miss       60.2     0.50
+PG writes     distinct prompts only        5.0     0.04
+
+Kafka produce 2/req + 1/distinct         183.1     1.54
+Kafka replication  RF3, so x2 more       366.2     3.07
+Kafka consume      3 consumer groups     549.3     4.61
+```
+
+The produce figure, 183 MiB/s, independently lands within 12% of the 208 MiB/s
+the storage section used - which is the sort of agreement that makes both
+numbers more believable.
+
+## Per node, against each instance's actual limit
+
+```
+gateway     m7i.4xlarge   39 nodes     4.5 MiB/s/node   0.04 of 12.5 Gbps   0.3%
+Redis       r7g.4xlarge    4 nodes    19.9 MiB/s/node   0.17 of 15.0 Gbps   1.1%
+PostgreSQL  r7g.8xlarge   12 nodes     5.4 MiB/s/node   0.05 of 15.0 Gbps   0.3%
+Kafka       m7i.2xlarge    9 nodes   101.7 MiB/s/node   0.85 of 12.5 Gbps   6.8%
+```
+
+**Network is not the constraint anywhere, and it is not close.** The binding
+constraints stay what they were: **CPU for embedding** (1,193 vCPU, 94 nodes) and
+**RAM for the HNSW index** (which must not spill to disk, and therefore decides
+the shard count). Kafka is the busiest tier on the wire at 6.8% of one node's
+link, and it is sized by disk throughput long before that matters.
+
+That is a useful negative result rather than a missing section: it says the
+hundreds of gigabytes being moved per day are a rounding error against modern
+instance networking, and that nothing in the plan needs to change because of it.
+
+## Egress, which is the part that costs money
+
+```
+~954 GiB/day to clients      at $0.09/GB  ~=  $92/day,  ~$2,800/month
+```
+
+Small next to the compute - 158 nodes is the dominant line by orders of magnitude
+- and worth stating because cross-AZ and egress charges are the classic surprise
+in a plan that only counted instances.
+
+## What this is NOT
+
+Derived, not measured. It multiplies measured *entry sizes* by assumed *request
+and response sizes* (1 KiB in, 0.5 KiB out), and the response figure comes from
+the ~190-character answers in the benchmark corpus. Real answers are longer, and
+every line above scales linearly with that: answers averaging 1,500 characters
+would make the client egress ~8x larger - still under 3 Gbps across 39 nodes.
+
+Which is the honest summary: **the conclusion survives being wrong about the
+input by an order of magnitude**, and that is the only reason it can be stated
+with any confidence at all.
+
+---
+
 **Previous:** [B9 — PostgreSQL](B9-postgresql.md).
 **Next:** B11 — start and stop commands.
