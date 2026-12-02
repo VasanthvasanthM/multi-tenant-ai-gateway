@@ -34,31 +34,14 @@
 # services start. On a machine that is already running the gateway, Redis and
 # Kafka, expect to raise the k3d node's memory or to stop Kafka first.
 #
-# DEV ONLY, and more so than dev-infra.yaml. The pg_hba below trusts replication
-# connections from anywhere in the cluster network, which is acceptable for a
-# throwaway cluster behind a NetworkPolicy and is not acceptable anywhere else.
+# DEV ONLY, and more so than dev-infra.yaml. The pg_hba that makes this possible
+# lives there - it trusts replication connections from anywhere in the cluster
+# network, which is acceptable for a throwaway laptop cluster behind the chart'''s
+# NetworkPolicy and is not acceptable anywhere else.
 # A real deployment uses a Postgres operator - CloudNativePG, Crunchy, or a
 # managed service - which does base backups, failover and certificate rotation
 # properly, none of which belongs in a hand-written manifest.
 # =============================================================================
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: aigw-postgres-hba
-  labels: { app.kubernetes.io/part-of: ai-gateway, ai-gateway.io/scope: dev-infra }
-data:
-  # The official image appends only "host all all all <method>" to the pg_hba it
-  # generates, and a REPLICATION connection does not match the database name
-  # "all" - so pg_basebackup against an unmodified image fails with
-  # "no pg_hba.conf entry for replication connection". That one missing line is
-  # the whole reason this ConfigMap exists.
-  pg_hba.conf: |
-    local   all         all                       trust
-    host    all         all         0.0.0.0/0     scram-sha-256
-    host    all         all         ::0/0         scram-sha-256
-    host    replication all         0.0.0.0/0     trust
-    host    replication all         ::0/0         trust
----
 # -----------------------------------------------------------------------------
 # shard-1: a second, independent primary.
 #
@@ -199,50 +182,3 @@ spec:
             limits: { memory: 512Mi }
           volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
       volumes: [{ name: data, emptyDir: {} }]
----
-# -----------------------------------------------------------------------------
-# The primary has to be told to keep WAL for a standby and to allow replication
-# connections. This patches the Deployment from dev-infra.yaml rather than
-# duplicating it, so the two files cannot drift.
-#
-#   kubectl patch deployment postgres --patch-file deploy/k8s/dev-infra-sharded.yaml \
-#     --type strategic -o yaml --dry-run=client   # inspect first
-#
-# Applying this document directly replaces the container's command and mounts
-# the pg_hba above. wal_level=replica is the setting that makes a standby
-# possible at all; max_wal_senders bounds how many may stream.
-# -----------------------------------------------------------------------------
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: postgres
-  labels: { app.kubernetes.io/part-of: ai-gateway, ai-gateway.io/scope: dev-infra }
-spec:
-  template:
-    spec:
-      containers:
-        - name: postgres
-          args:
-            - postgres
-            - -c
-            - hba_file=/etc/postgresql/pg_hba.conf
-            - -c
-            - wal_level=replica
-            - -c
-            - max_wal_senders=4
-            - -c
-            - max_replication_slots=4
-            - -c
-            - hot_standby=on
-            - -c
-            - listen_addresses=*
-          volumeMounts:
-            - { name: data, mountPath: /var/lib/postgresql/data }
-            - { name: hba, mountPath: /etc/postgresql, readOnly: true }
-      volumes:
-        - name: data
-          emptyDir: {}
-        - name: hba
-          configMap:
-            name: aigw-postgres-hba
-            items: [{ key: pg_hba.conf, path: pg_hba.conf }]

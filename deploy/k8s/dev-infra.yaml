@@ -32,6 +32,36 @@ stringData:
   username: aigw
   password: aigw-dev-only
 ---
+# -----------------------------------------------------------------------------
+# pg_hba for the primary.
+#
+# Here rather than in dev-infra-sharded.yaml because the primary is DEFINED here,
+# and a partial Deployment in a second apply-able file would be a trap: apply
+# three-way-merges against last-applied-configuration, so every field present on
+# the live object and absent from the partial document gets removed.
+#
+# The official image appends only "host all all all <method>" to the pg_hba it
+# generates, and a REPLICATION connection does not match the database name "all" -
+# so pg_basebackup against an unmodified image fails with "no pg_hba.conf entry
+# for replication connection". That one missing line is why this exists.
+#
+# Replication is trusted from inside the cluster network, which is acceptable for
+# a throwaway laptop cluster behind the chart's NetworkPolicy and is not
+# acceptable anywhere else. A real deployment uses a Postgres operator.
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aigw-postgres-hba
+  labels: { app.kubernetes.io/part-of: ai-gateway, ai-gateway.io/scope: dev-infra }
+data:
+  pg_hba.conf: |
+    local   all         all                       trust
+    host    all         all         0.0.0.0/0     scram-sha-256
+    host    all         all         ::0/0         scram-sha-256
+    host    replication all         0.0.0.0/0     trust
+    host    replication all         ::0/0         trust
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -57,6 +87,23 @@ spec:
         - name: postgres
           image: pgvector/pgvector:0.8.7-pg17-trixie
           imagePullPolicy: IfNotPresent
+          # Replication-capable whether or not a standby exists: wal_level=replica
+          # costs nothing on its own and makes dev-infra-sharded.yaml purely
+          # additive instead of having to reach back in and patch this object.
+          args:
+            - postgres
+            - -c
+            - hba_file=/etc/postgresql/pg_hba.conf
+            - -c
+            - wal_level=replica
+            - -c
+            - max_wal_senders=4
+            - -c
+            - max_replication_slots=4
+            - -c
+            - hot_standby=on
+            - -c
+            - listen_addresses=*
           env:
             - name: POSTGRES_DB
               value: aigw
@@ -82,8 +129,16 @@ spec:
           resources:
             requests: { memory: 192Mi, cpu: 100m }
             limits: { memory: 512Mi }
-          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
-      volumes: [{ name: data, emptyDir: {} }]
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: hba, mountPath: /etc/postgresql, readOnly: true }
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: hba
+          configMap:
+            name: aigw-postgres-hba
+            items: [{ key: pg_hba.conf, path: pg_hba.conf }]
 ---
 apiVersion: v1
 kind: Service
