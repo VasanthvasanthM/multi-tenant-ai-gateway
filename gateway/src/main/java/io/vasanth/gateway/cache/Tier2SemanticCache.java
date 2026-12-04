@@ -115,12 +115,34 @@ public class Tier2SemanticCache {
                 :createdAt, :expiresAt)
             """;
 
+    /**
+     * Increments a row's popularity counter.
+     *
+     * <h2>Matched on cache_key, not on id</h2>
+     *
+     * <p>This matched {@code id} until 2026-12-02, and that was wrong in exactly one
+     * situation: a dual-write migration. {@code id} is {@code BIGSERIAL}, so it comes from
+     * a per-shard sequence - the source shard's row 4,217 and the target shard's row 4,217
+     * are unrelated rows. The counter update is issued to BOTH shards with the id that came
+     * back from the source, so on the target it incremented whichever row happened to hold
+     * that id. Since both sequences start at 1, that collision is the normal case rather
+     * than a rare one.
+     *
+     * <p>The damage is not a wrong answer - it is a corrupted eviction order on the shard
+     * being migrated to, which is precisely what dual-writing this counter was added to
+     * protect. {@code cache_key} is stable across shards and indexed by
+     * {@code prompt_cache_key}, so matching on it is both correct and cheap.
+     *
+     * <p>It can now update more than one row, because {@code (tenant_id, cache_key)} is not
+     * unique - two concurrent misses can store the same prompt twice. Incrementing both is
+     * the better answer for an eviction ordering anyway.
+     */
     private static final String RECORD_HIT_SQL = """
             UPDATE prompt_cache
                SET hit_count = hit_count + 1,
                    last_hit_at = now()
              WHERE tenant_id = :tenantId
-               AND id = :id
+               AND cache_key = :cacheKey
             """;
 
     /**
@@ -193,6 +215,7 @@ public class Tier2SemanticCache {
             TenantId tenant,
             ModelId model,
             Embedding queryVector,
+            String queryText,
             String embeddingModelId,
             boolean semanticallyMeaningful) {
 
@@ -239,7 +262,7 @@ public class Tier2SemanticCache {
                     }
                 })
                 .flatMap(candidate -> decide(
-                        candidate, tenant, startNanos, semanticallyMeaningful))
+                        candidate, tenant, queryText, startNanos, semanticallyMeaningful))
                 .onErrorResume(error -> {
                     // Tier 2 is an optimisation, never a dependency. A database failure
                     // degrades the system to "slower and more expensive", not "down".
@@ -252,6 +275,7 @@ public class Tier2SemanticCache {
     private Mono<CompletionResponse> decide(
             Candidate candidate,
             TenantId tenant,
+            String queryText,
             long startNanos,
             boolean semanticallyMeaningful) {
 
@@ -277,17 +301,23 @@ public class Tier2SemanticCache {
         if (config.shadowMode()) {
             // The whole point of shadow mode: record what would have been served so the
             // false-hit rate can be measured on real traffic before anyone relies on it.
+            //
+            // BOTH prompts, on one line. This logged only the stored prompt until
+            // 2026-11-15, which made the output unreadable for the one purpose it
+            // exists for: a reviewer saw "would have served requirement 7" with no way
+            // to know whether the caller asked about 7 or 8 - the correct match and the
+            // false hit printed identically. The whole false-hit rate was uncountable.
             shadowWouldHave.increment();
             shadowed.increment();
             log.info(
-                    "tier-2 SHADOW would have served tenant={} similarity={} prompt=\"{}\"",
+                    "tier-2 SHADOW tenant={} similarity={} asked=\"{}\" wouldHaveServed=\"{}\"",
                     tenant, String.format("%.4f", candidate.similarity),
-                    abbreviate(candidate.promptText));
+                    abbreviate(queryText), abbreviate(candidate.promptText));
             return Mono.empty();
         }
 
         hits.increment();
-        recordHit(tenant, candidate.cacheKey, candidate.id).subscribe();
+        recordHit(tenant, candidate.cacheKey).subscribe();
         return Mono.just(candidate.toResponse(elapsed));
     }
 
@@ -314,21 +344,31 @@ public class Tier2SemanticCache {
         // Bucketed for a whale, the plain primary otherwise. The discriminator is the
         // Tier-1 digest, so the same prompt always lands in the same bucket - which is
         // what keeps an exact-hash lookup a single hop even for a sub-sharded tenant.
-        return database.forWriteBucket(cacheKey.tenantId(), cacheKey.hex()).sql(INSERT_SQL)
-                .bind("tenantId", cacheKey.tenantId().value())
-                .bind("cacheKey", cacheKey.hex())
-                .bind("modelId", model.value())
-                .bind("embeddingModel", embeddingModelId)
-                .bind("promptText", promptText)
-                .bind("embedding", embedding.toPgVector())
-                .bind("response", response.content())
-                .bind("promptTokens", response.usage().promptTokens())
-                .bind("completionTokens", response.usage().completionTokens())
-                .bind("provider", response.provider().value())
-                .bind("createdAt", response.createdAt())
-                .bind("expiresAt", now.plus(config.tier2Ttl()))
-                .fetch()
-                .rowsUpdated()
+        // forWriteBucketAll, not forWriteBucket: one client normally, and BOTH the source
+        // and the target while this tenant is being migrated, so the new shard is already
+        // current when the ring changes and nothing has to be copied afterwards. That is
+        // what lets a migration run without pausing the tenant.
+        //
+        // concatMap rather than flatMap: sequential, so the source is written before the
+        // target is attempted. If the target is unreachable the row is still durable on
+        // the shard currently serving reads.
+        return Flux.fromIterable(
+                        database.forWriteBucketAll(cacheKey.tenantId(), cacheKey.hex()))
+                .concatMap(client -> client.sql(INSERT_SQL)
+                        .bind("tenantId", cacheKey.tenantId().value())
+                        .bind("cacheKey", cacheKey.hex())
+                        .bind("modelId", model.value())
+                        .bind("embeddingModel", embeddingModelId)
+                        .bind("promptText", promptText)
+                        .bind("embedding", embedding.toPgVector())
+                        .bind("response", response.content())
+                        .bind("promptTokens", response.usage().promptTokens())
+                        .bind("completionTokens", response.usage().completionTokens())
+                        .bind("provider", response.provider().value())
+                        .bind("createdAt", response.createdAt())
+                        .bind("expiresAt", now.plus(config.tier2Ttl()))
+                        .fetch()
+                        .rowsUpdated())
                 .doOnError(error ->
                         log.warn("tier-2 store failed for {}: {}",
                                 cacheKey.shortForm(), error.toString()))
@@ -339,7 +379,7 @@ public class Tier2SemanticCache {
                 .then();
     }
 
-    private Mono<Void> recordHit(TenantId tenant, String cacheKey, long id) {
+    private Mono<Void> recordHit(TenantId tenant, String cacheKey) {
         // Bucketed by the row's OWN cache key, which the query now returns. Writes bucket
         // on exactly that value, so this lands on the shard the row lives on even for a
         // sub-sharded whale whose read fanned out across buckets.
@@ -349,11 +389,15 @@ public class Tier2SemanticCache {
         // then hit the tenant's base shard and silently matched nothing, so hit_count
         // stayed zero for most of a whale's rows - which is what the indexer's
         // evict-by-unpopularity ordering reads.
-        return database.forWriteBucket(tenant, cacheKey).sql(RECORD_HIT_SQL)
-                .bind("tenantId", tenant.value())
-                .bind("id", id)
-                .fetch()
-                .rowsUpdated()
+        // Both shards during a migration, for the same reason as the insert: the hit
+        // counter is what the indexer's evict-by-unpopularity ordering reads, so a target
+        // shard that missed the window would evict the wrong rows first.
+        return Flux.fromIterable(database.forWriteBucketAll(tenant, cacheKey))
+                .concatMap(client -> client.sql(RECORD_HIT_SQL)
+                        .bind("tenantId", tenant.value())
+                        .bind("cacheKey", cacheKey)
+                        .fetch()
+                        .rowsUpdated())
                 .onErrorResume(error -> {
                     // Pure telemetry. Never allowed to affect serving.
                     log.debug("tier-2 hit counter update failed: {}", error.toString());
