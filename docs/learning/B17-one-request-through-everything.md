@@ -440,3 +440,115 @@ everything else happened after they had already gone.
 **See also:** [B4 — Request flow](B4-request-flow.md),
 [B18 — Observability](B18-observability.md),
 [B15 — API keys](B15-api-keys-and-identity.md).
+
+---
+
+## Shadow mode — which service does what, and what still gets stored
+
+First a clarification that changes the whole answer: **shadow mode is a Tier-2
+setting only.**
+
+```
+Tier 1   has NO shadow mode. It serves normally - all 69.6% of hits.
+Tier 2   is the one being withheld.
+```
+
+So shadow mode costs Tier 2's extra savings, not the cache's.
+
+### With it ON, step by step
+
+```
+1. Tier 1 lookup              GATEWAY -> Redis
+      hit?  -> SERVED NORMALLY. Shadow mode is not involved at all.
+      miss? -> continue
+
+2. embed the prompt           GATEWAY, in-process, 29.7 ms
+
+3. vector search              GATEWAY -> PostgreSQL (a replica)
+      returns the nearest row INCLUDING its `response` text
+
+4. the decision               GATEWAY
+      similarity 0.9987 >= 0.95 -> it WOULD have served
+      but shadow mode: log it, count it, return EMPTY
+
+5. the vendor                 GATEWAY -> OpenAI        <- WE PAY
+```
+
+The gateway does **all** of Tier 2's work and then throws the answer away.
+
+### And the result is still stored
+
+```
+6. Tier 1 write               GATEWAY -> Redis
+      SET {tenant:acme}:c1:<hash> <the VENDOR's answer> EX 3600
+
+7. cache-write event          GATEWAY -> Kafka (gateway.cache-write.v1)
+      4,418 bytes, carrying the vector
+
+8. the indexer consumes it    INDEXER -> PostgreSQL
+      INSERT INTO prompt_cache (..., embedding, response, ...)
+      + an HNSW index insertion
+```
+
+```
+which service writes REDIS?      the GATEWAY, directly (Tier 1)
+which service writes POSTGRES?   the INDEXER, via Kafka (Tier 2)
+```
+
+**The gateway never writes Tier 2 itself**, in shadow mode or out of it. That is
+the indexer's entire reason to exist: an HNSW insertion is a graph search plus
+~32 neighbour link updates, and *"a cache miss would pay index-maintenance cost
+on the user's critical path - so a miss gets slower precisely when the system is
+already missing."*
+
+### The consequence worth understanding
+
+```
+shadow mode ON:
+    Tier 2 is still FILLED        <- the indexer keeps writing rows
+    Tier 2 is never READ for serving
+    Tier 1 keeps serving normally
+```
+
+**The cache keeps growing while being withheld** - which is exactly what you
+want, because the moment shadow mode is switched off:
+
+```
+the rows are already there
+the HNSW index is already built
+you get the full hit rate immediately, not after a day of refilling
+```
+
+### What it costs, and what it buys
+
+```
+COSTS   29.7 ms of embedding + a vector search on every Tier-1 miss, and the
+        vendor call anyway: Tier 2's full CPU cost with none of its savings.
+        Tier 1's 69.6% is unaffected.
+
+BUYS    the only honest evidence about a feature that can return a confidently
+        wrong answer
+```
+
+Every line below came out of a shadow log, and nobody was served a wrong answer
+to obtain them:
+
+```
+0.9987   requirement 7 vs 8      <- WRONG ANSWER, and it scores HIGHEST
+0.9101   genuine paraphrase
+0.8308   genuine paraphrase
+0.5093   genuine paraphrase
+```
+
+### And the budget gate's shadow mode, for contrast
+
+Nothing to store - it logs and allows:
+
+```
+budget SHADOW would have refused tenant acme: used 10200000 of 10000000
+```
+
+Same pattern, different control, and the same rule behind both: **any control
+that can refuse a request, or substitute a different answer, should have a shadow
+mode** - because the only honest way to find out what it would do is to let it
+decide on real traffic without letting it act.

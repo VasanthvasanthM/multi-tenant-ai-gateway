@@ -456,3 +456,136 @@ need it.
 
 **See also:** [B6c0 — What each service does](B6c0-what-each-service-does.md),
 [B7 — Redis](B7-redis.md), [B14 — Fleet from unit values](B14-fleet-from-unit-values.md).
+
+---
+
+## Which service issues the key, and how
+
+```
+POST /v1/tenants
+        │
+        ▼
+TenantHandler         control-plane    validates the request
+        │
+        ▼
+TenantProvisioner     control-plane    <- the key is born here
+        │
+        ├─ ApiKeys.newSecret()         the code lives in `common`
+        ├─ ApiKeys.sha256Hex(secret)
+        └─ ApiKeys.fingerprint(digest)
+```
+
+```
+the CODE       common/.../auth/ApiKeys.java   a shared library, framework-free
+the CALLER     control-plane, TenantProvisioner - the ONLY service that issues keys
+the gateway    never generates one. It only ever hashes and compares.
+```
+
+### Three steps
+
+```java
+public static String newSecret() {
+    byte[] raw = new byte[SECRET_BYTES];      // 32 bytes = 256 bits
+    RANDOM.nextBytes(raw);                    // SecureRandom, seeded by the OS
+    return PREFIX + Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+}
+```
+
+```
+1. ask the OS for 32 random bytes
+       3b7c1f9a4e2d8b05c6a1f73e90d42b8859fa6c3017de4b92a5081cf6b3e7d204
+2. encode as base64url
+       O3wfmk4tiwXGofc-kNQriFn6bDAX3kuSpQgc9rPn0gQ        43 characters
+3. prefix it
+       sk-O3wfmk4tiwXGofc-kNQriFn6bDAX3kuSpQgc9rPn0gQ     46 characters
+```
+
+```
+32 bytes = 256 bits   brute force is not a consideration at any scale
+SecureRandom          the OS entropy pool, not a pseudo-random generator
+base64url             43 characters instead of 64 in hex, and nothing needing
+                      escaping in a header or a URL
+"sk-"                 so a human - or a secret scanner - recognises it on sight.
+                      GitHub's scanners look for prefixes exactly like this.
+```
+
+---
+
+## What happens when Redis is down
+
+The short answer, and it corrects an impression the rest of this project's
+"fail open" language can leave: **a total Redis outage is an outage.**
+
+Redis does four jobs and they do not fail the same way:
+
+```
+job                   if Redis is down         effect
+--------------------------------------------------------------------------
+authentication        fails CLOSED             401 on EVERY request
+rate limiting         fails open (config)      everyone allowed through
+Tier-1 cache          fails open (a miss)      expensive, still works
+budget                off by default           n/a
+```
+
+```java
+// Authentication fails closed, unconditionally. Unlike the rate limiter, which
+// trades enforcement for availability, there is no acceptable reading of
+// "Redis is down so let everyone in".
+```
+
+```
+Redis loses the CACHE      ->  the product costs more and keeps working
+Redis disappears ENTIRELY  ->  every request is 401. THE PRODUCT IS DOWN.
+```
+
+And there is **no local cache** in front of the lookup:
+
+```java
+private final Map<String, TenantId> bootstrapKeys;   // empty in production
+```
+
+Those bootstrap entries are a development convenience, and the gateway says so
+loudly at startup:
+
+```
+"{} static bootstrap API key(s) configured. These are for local development
+ only and MUST NOT be set in a deployed environment."
+```
+
+### Why it is built this way, and it is defensible
+
+The alternative - *accept any key when the store is unreachable* - means anyone
+on the internet can use the gateway, spend the vendor budget, and leave no
+attributable trace.
+
+> **A cost optimisation should fail open. A security control must fail closed.**
+> The price of that rule is that the security control's datastore becomes a
+> dependency of availability.
+
+### What actually mitigates it
+
+```
+1. REPLICAS, and this is why Redis has them
+   5 primaries + 5 replicas. Lose a primary and its replica is promoted;
+   only that shard's tenants blip. Redis is a CACHE for three of its jobs and a
+   SYSTEM OF RECORD for one - the replicas exist for that one.
+
+2. THE RECONCILE LOOP
+   Redis comes back EMPTY after a restart. The control-plane rewrites every key
+   digest within 60 seconds. Without it, one restart would lock every tenant out
+   permanently while Postgres still said they were active.
+
+3. THE 24-HOUR TTL rather than four minutes
+   1,440 failed reconciles of headroom, precisely because this failure is
+   catastrophic rather than merely annoying.
+
+4. NOT BUILT: an in-process auth cache
+   30 seconds of local caching would make a brief outage invisible - at the cost
+   of a revoked key working for up to 30 seconds, and ~1 ms off every request
+   and three fewer Redis nodes besides. That trade is not obviously right, which
+   is why it has not been made. See A57.
+```
+
+So the complete answer: **a Redis outage is an availability incident, mitigated by
+replication and made recoverable by the reconcile - not something the system
+shrugs off.**

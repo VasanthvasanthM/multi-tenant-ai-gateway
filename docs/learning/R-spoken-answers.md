@@ -2020,3 +2020,108 @@ were confirming.**
 > that was really 30 and drove 94 nodes, and a consumer tier sized in vCPUs for a
 > workload bound by partition streams, out by 34x. The test I apply now is whether
 > the conclusion survives the input being wrong by ten times."*
+
+---
+
+### R4 follow-up — the token bucket, worked on the committed numbers
+
+```yaml
+gateway.rate-limit:
+  enabled: true
+  capacity: 100                 # the biggest burst allowed
+  refill-per-second: 20         # the sustained rate
+  fail-open: true
+```
+
+```
+capacity 100   refill 20/s   ->   one token arrives every 50 ms
+```
+
+These are the committed **dev** defaults. Production limits would be per tenant,
+from the `tenants` table.
+
+```
+REFILL (always first)
+    tokens = min(capacity, tokens + elapsedMillis x refillPerSecond / 1000)
+
+THE WAIT (only if short)
+    deficit          = requested - tokens
+    retryAfterMillis = ceil(deficit / refillPerSecond x 1000)
+```
+
+#### A burst
+
+```
+time       event                      tokens before   after    verdict
+-----------------------------------------------------------------------------
+   0 ms    idle, bucket full                      -    100.0
+   0 ms    burst of 100 requests               100.0      0.0   all 100 ALLOWED
+   0 ms    request 101                            0.0      0.0   429, retry in 50 ms
+  50 ms    ...waiting                              -      1.0
+ 100 ms    ...waiting                              -      2.0
+ 500 ms    ...waiting                              -     10.0
+1000 ms    ...waiting                              -     20.0
+5000 ms    ...waiting                              -    100.0   full again
+10000 ms   ...waiting                              -    100.0   capped
+```
+
+**All 100 at once are allowed** - the whole point of a token bucket. An idle
+client saves up allowance, so a batch job firing 100 requests after a minute of
+silence is well inside its average and is not punished for arriving together.
+
+**Request 101 gets a number, not a guess:**
+
+```
+deficit = 1 - 0.0 = 1.0
+retry   = ceil(1.0 / 20 x 1000) = 50 ms
+```
+
+`ceil`, not `round`: rounding down tells the client to return just *before* the
+token exists, so it fails again - turning the limiter into a retry generator that
+amplifies the overload it exists to prevent.
+
+#### Steady state at exactly the limit, 20/second
+
+```
+second 1:  +20 refilled, -20 spent   sustainable
+second 2:  +20 refilled, -20 spent   sustainable
+second 3:  +20 refilled, -20 spent   sustainable
+```
+
+#### And slightly over, at 25/second
+
+```
+second 1:   75.0 left
+second 2:   70.0 left
+second 3:   65.0 left
+second 4:   60.0 left
+second 5:   55.0 left
+```
+
+```
+each second: +20 arrive, -25 spent  ->  net -5
+100 / 5 = TWENTY SECONDS of grace before the first 429
+```
+
+> **The bucket is a 20-second grace period at 125% of the limit.** Brief
+> overshoots are absorbed; only persistent ones are throttled, and only after
+> twenty seconds. A hard limit would reject the 21st request in the first second.
+
+#### Two details inside the script
+
+```lua
+local clock = redis.call('TIME')
+```
+
+The clock comes from **Redis**, not the pod. Pods run on machines with drifting
+clocks; one running five seconds fast would store a future timestamp, and every
+other pod would then compute a negative elapsed time and **refill nothing** - the
+bucket would stay empty forever. Redis is the one clock they already share.
+
+```lua
+if tokens == nil or lastRefill == nil then
+  tokens = capacity          -- start FULL, not empty
+```
+
+A new or expired bucket starts full. Starting empty makes a tenant's very first
+request fail, which is indistinguishable from an outage to them.
