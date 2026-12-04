@@ -508,3 +508,274 @@ NO TOOL          nothing computes WHICH tenants to migrate automatically from th
 **See also:** [B5d — Shard migration in plain words](B5d-shard-migration-in-plain-words.md),
 [B5e — Shard operations worked](B5e-shard-operations-worked.md),
 [shard-migration.md](../runbooks/shard-migration.md).
+
+---
+
+# Appendix 1 — Verification, explained from the start
+
+## Why a row count is not a verification
+
+```
+source: 1,000 rows for acme
+target: 1,000 rows for acme      ->  done?
+```
+
+No. Consider what that does **not** rule out:
+
+```
+50 of them are the WRONG rows
+a TEXT column was truncated in transit
+a timestamp lost its timezone
+a numeric round-tripped through a float and came back 0.30000000000000004
+```
+
+Every one gives you **the right number of wrong rows**, and the count passes.
+
+The library analogy: moving 1,000 books to a new building.
+
+```
+COUNTING      "1,000 here, 1,000 there" - says nothing about WHICH books
+FINGERPRINT   read every book, write down a code for its exact text, add the
+              codes up. Same total both sides = the same books, word for word.
+```
+
+## The query, inside out
+
+```sql
+SELECT coalesce(md5(string_agg(row_md5, '' ORDER BY row_md5)), 'empty')
+  FROM (
+    SELECT md5(t::text) AS row_md5
+      FROM usage_ledger t
+     WHERE tenant_id = 'acme'
+  ) s;
+```
+
+```
+STEP 1   t::text        turn the WHOLE ROW into one string
+                        -> "(1,acme,7f3b2c81,gpt-4o-mini,upstream,openai,22,48,...)"
+STEP 2   md5(...)       fingerprint that row  -> "a3f91c7e4b2d8065..."  32 chars
+STEP 3   repeat         for all 1,000 of acme's rows
+STEP 4   string_agg     glue the 1,000 fingerprints into one string, SORTED
+                        -> "0f1a...2b4c...a3f9...ff02..."   32,000 characters
+STEP 5   md5(...)       fingerprint the whole thing  -> ONE 32-character answer
+STEP 6   compare        run it on the source, run it on the target
+```
+
+```
+source  7c4e81a05b93df26...
+target  7c4e81a05b93df26...   identical -> the rows are the same rows
+```
+
+Change one character in one row out of a million and the final 32 characters are
+completely different.
+
+## Why ORDER BY is not optional
+
+```
+// ORDER BY is essential: md5 of a concatenation depends on order, and two
+// databases have no reason to return rows in the same physical order.
+```
+
+```
+the source returns rows in insertion order
+the target returns them in the order the COPY wrote them
+same rows, different sequence -> different concatenation -> different md5
+-> a FALSE MISMATCH on correct data
+```
+
+Sorting the fingerprints makes the answer depend only on **which rows exist**.
+
+## And prompt_cache sums instead of gluing
+
+```sql
+SELECT count(*),
+       SUM(('x' || substr(md5(cache_key || '|' || model_id || '|' || ...
+                || embedding::text || '|' || response || ...), 1, 8))::bit(32)::bigint)
+```
+
+```
+MEMORY   string_agg builds ONE string holding every row. At 12 million rows that
+         is hundreds of megabytes on the database server. A running SUM is one
+         number.
+ORDER    addition does not care about order, so no ORDER BY is needed at all.
+         3 + 7 + 2 = 2 + 3 + 7
+```
+
+## Three columns deliberately excluded
+
+```
+id             a per-shard BIGSERIAL - the same logical row has a DIFFERENT id on
+               each shard, so including it guarantees a mismatch on correctly
+               copied data
+hit_count      moves on its own while traffic is served
+last_hit_at    the same
+```
+
+```
+include them  ->  every verification of a LIVE tenant fails
+exclude them  ->  the checksum answers "are these the same rows?", which is the
+                  actual question
+```
+
+Demonstrated by a test: it appends one `.` to one response on the target,
+confirms **the row counts still match**, and confirms the checksum does not.
+
+## When it mismatches, a retry cannot fix it
+
+```bash
+./scripts/shard-migrate.sh reset-target --tenant acme --to "$TO" --confirm
+```
+
+```
+// [a row can be] already present but wrong, because ON CONFLICT DO NOTHING
+// skips it - which is exactly what makes a retry safe after a network drop, and
+// exactly what makes it useless against corruption.
+```
+
+```
+a MISSING row   ->  re-run the copy; it fills the gap
+a WRONG row     ->  re-running copies NOTHING, because the key already exists.
+                    The tenant must be emptied on the target and started again.
+```
+
+---
+
+# Appendix 2 — How a request finds the right shard *while* data is moving
+
+## The rule
+
+```java
+private ShardId shardForRead(TenantId tenantId) {
+    MigrationState state = migrationState.apply(tenantId);
+    if (state != null && state.isDual()) {
+        return state.from();          // ignore the ring entirely
+    }
+    return router.route(tenantId);
+}
+```
+
+```
+no note  ->  the ring decides
+a note   ->  the note decides, and it says "read the SOURCE"
+```
+
+```
+redis> HGETALL gateway:migrating
+1) "acme"   2) "dual:shard-1:shard-4"
+```
+
+Every pod reads that hash every **2 seconds**.
+
+## The seven phases
+
+```
+phase             ring says   note says             reads go to  writes go to
+------------------------------------------------------------------------------------
+1 before          shard-1     -                     shard-1      shard-1
+2 dual-write on   shard-1     dual:shard-1:shard-4  shard-1      BOTH
+3 copying         shard-1     dual:shard-1:shard-4  shard-1      BOTH
+4 verified        shard-1     dual:shard-1:shard-4  shard-1      BOTH
+5 ring reloaded   shard-4 *   dual:shard-1:shard-4  shard-1      BOTH
+6 migration end   shard-4     -                     shard-4      shard-4
+7 cleanup         shard-4     -                     shard-4      shard-4
+```
+
+**Reads never move until the note is removed**, and the note is only removed after
+the checksum has passed - so a read can never be served from a half-filled shard.
+
+Note phase 2: the ring has **not** changed yet. shard-4 is not even in the
+configuration. The note's only job at that point is *"also write to shard-4."*
+
+## And phase 5 is where the override earns its keep
+
+```
+* a config reload is a ROLLING restart. It is not atomic.
+```
+
+```
+for a minute or two:
+    pod A has reloaded    ->  4 shards  ->  route(acme) = shard-4
+    pod B has not yet     ->  3 shards  ->  route(acme) = shard-1
+```
+
+Two pods, two different answers, at the same instant. Without the note:
+
+```
+pod A reads shard-4, pod B reads shard-1
+-> the same customer gets different results depending on which pod served them
+```
+
+With the note, both pods see `dual:shard-1:shard-4` in Redis and both return
+`state.from()`.
+
+> **The ring config is per-pod. The note is shared.** That is the reason the
+> override exists: it makes reads deterministic across a rolling config change,
+> which the ring alone cannot be.
+
+## If Redis dies mid-migration
+
+```java
+if (System.nanoTime() - lastSuccessNanos > MAX_STALENESS.toNanos()) {   // 60 s
+    return null;        // abandon the note, fall back to the ring
+}
+```
+
+```
+a single failed read   ->  keep the previous note. One blip must not stop a
+                           dual-write mid-copy.
+more than 60 seconds   ->  abandon it and trust the ring
+```
+
+Which gives one concrete operational rule:
+
+```
+phases 2-4 (the ring still says shard-1):
+    Redis dies -> pods fall back to the ring -> shard-1 -> still CORRECT.
+    They stop writing to shard-4, so the copy must be redone.
+
+phase 5 (the ring says shard-4, and the note is the only thing holding reads back):
+    Redis dies -> pods fall back to the ring -> shard-4 -> which is COMPLETE,
+    because verify passed in phase 4.
+```
+
+> **Do not update the ring config until verify has passed.** That single ordering
+> rule is what makes the 60-second fail-open safe at every phase: the ring's
+> answer is only ever "wrong" during phases 2-4, and during those phases the ring
+> still points at the source.
+
+## Proven, not described
+
+```java
+database.useMigrationState(id ->
+        id.value().equals(tenant) ? MigrationState.dualWrite(from, to) : null);
+
+List<DatabaseClient> targets = database.forWriteAll(TenantId.of(tenant));
+assertThat(targets).hasSize(2);                                   // TWO clients
+
+assertThat(countIn(direct.get(from), tenant)).isEqualTo(1L);      // in BOTH
+assertThat(countIn(direct.get(to),   tenant)).isEqualTo(1L);      // real databases
+
+assertThat(whoami(database.forRead(TenantId.of(tenant))))         // and reads
+        .isEqualTo(from.value());                                 // come from the SOURCE
+```
+
+`whoami` is the destination database's **own answer** about its identity, so the
+test cannot fake which server replied. And the reverse:
+
+```java
+database.useMigrationState(null);          // the note is removed
+assertThat(whoami(database.forRead(TenantId.of(tenant))))
+        .isEqualTo(database.shardOf(TenantId.of(tenant)).value());   // the ring again
+```
+
+## Two sentences
+
+> **Verifying:** a row count passes when the right number of wrong rows arrived,
+> so fingerprint the content of every row and compare one 32-character answer per
+> side - excluding the columns that legitimately differ between shards, or every
+> live tenant fails verification.
+
+> **Routing during a move:** the ring is per-pod configuration and a rolling
+> reload means pods disagree for a minute; a shared note in Redis overrides the
+> ring and pins reads to the source until the checksum has passed, so a read can
+> never be served from a half-filled shard.

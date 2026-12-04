@@ -407,6 +407,31 @@ Counts alone pass when the right **number** of **wrong** rows arrived: a
 truncated TEXT column, a timestamp that lost its zone, a numeric that
 round-tripped through a float. The checksum catches all of those. Proof below.
 
+### Do not update the ring config until verify has passed
+
+The migration note in Redis pins reads to the SOURCE, and it is abandoned after
+60 seconds of not being readable - at which point every pod falls back to the
+ring. So the ring's answer must stay correct during the window where the note is
+load-bearing:
+
+```
+phases dual-write .. verify   the ring still says the SOURCE
+    Redis dies -> pods fall back to the ring -> the source -> still CORRECT.
+    They stop writing to the target, so the copy must be redone.
+
+after the ring is reloaded    the ring says the TARGET
+    Redis dies -> pods fall back to the ring -> the target -> which is COMPLETE,
+    because verify passed before the reload.
+```
+
+Reload the ring in the wrong order - before verify - and a Redis outage sends
+reads to a half-filled shard.
+
+And one consequence worth knowing: a config reload is a **rolling** restart, so
+for a minute or two different pods hold different rings and disagree about which
+shard owns the tenant. The note is shared where the config is per-pod, which is
+what makes reads deterministic through that window.
+
 ### `prompt_cache` is deliberately not copied
 
 It is a cache. Dropping it costs one day of extra provider calls as it refills,
