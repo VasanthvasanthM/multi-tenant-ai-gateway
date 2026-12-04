@@ -1762,3 +1762,261 @@ NOT MEASURED  bulkhead isolation with two vendors, one slow
 > Redis outage makes the cache return a miss and makes authentication reject
 > everything, because one is a cost optimisation and the other is a security
 > control."*
+
+---
+
+## R9 — One measurement, and everything built on it
+
+> *"How do you know it scales?"*
+
+```
+271.3 requests per second, on one pod
+```
+
+One figure, one load campaign, a 1000m-CPU pod on a laptop. Alongside it: a
+**0.696** hit ratio that held at 0.696 / 0.694 / 0.699 across 1, 2 and 3 pods,
+p50 198 ms, p95 476 ms.
+
+From that one number comes a fleet for two billion requests a day:
+
+```
+2e9 / 86,400              =  23,148 rps average
+x 4 peak-to-average       =  92,593 rps at peak
+/ 271.3 rps per pod       =     342 pods
+/ 0.70 utilisation        =     488 pods
+/ 12.8 pods per node      =      39 nodes
+```
+
+**Nothing clever happens there.** It is division, which is exactly why the
+quality of the inputs is everything.
+
+### Why the hit ratio holding steady matters more than the rps
+
+If the ratio had drifted between the steps, the three measurements would be of
+**different systems** - a pod serving cheap cache hits does far more rps than one
+serving expensive upstream calls. Holding it steady is what makes "271 rps per
+pod" mean the same thing at 1 pod and at 488.
+
+### The uncomfortable part
+
+The fleet rests on **ten** inputs. When the plan was written, **two** were
+measured:
+
+```
+271.3 rps per pod              MEASURED
+0.696 hit ratio                MEASURED
+4x peak-to-average             ASSUMED
+0.70 utilisation               CHOSEN
+6 ms per embedding             ASSUMED
+10% distinct prompt rate       ASSUMED
+40% Tier-2 hit rate            ASSUMED
+2 KiB per Redis entry          ASSUMED
+4 KiB per Postgres row         ASSUMED
+2.3 KiB per HNSW entry         ASSUMED
+```
+
+So five were measured. Results:
+
+```
+                        assumed    measured      verdict
+embedding per prompt      6 ms     24-34 ms      REFUTED - 4.9x out
+HNSW index entry       2.30 KiB     2.24 KiB     confirmed, 2.6% out
+Postgres row           4.00 KiB     2.19 KiB     1.8x over
+Redis entry            2.00 KiB     0.60 KiB     3.3x over
+Tier-2 lookup           ~100 ms   115-295 ms     UNUSABLE
+```
+
+### The one that mattered
+
+```
+runs: 33.57, 30.54, 26.37, 24.16, 33.67 ms   (n=500 each, warm-up excluded)
+mean 29.7     min 24.2     max 33.7
+```
+
+Five runs, tight spread, **not one within 4x of the assumption**. And it drives
+the entire embedding fleet:
+
+```
+                  at 6 ms (assumed)   at 30 ms (measured)
+embeddings/core/s               167                    34
+embedding vCPU                  242                 1,193     4.9x
+nodes                            19                    94
+TOTAL FLEET                      87                   158
+```
+
+> Which **sharpens** the design argument rather than weakening it: embedding is
+> the dominant cost of this system, it is five times more dominant than the plan
+> assumed, and keeping it on the request path - where it measured 4-8 rps per pod
+> - was never going to work.
+
+### The measurement I refuse to use
+
+```
+vector search: 115 ms, 164 ms, 296 ms - over 313-500 rows, machine swapping
+```
+
+Three runs nearly 3x apart, on a table far too small for HNSW to behave as it
+will at 12 million rows. **That is not evidence of anything**, so ~100 ms stays
+labelled an assumption - now explicitly *untested* rather than quietly carried.
+
+And the whole Postgres tier turns on it: at 100 ms the query rate demands 126
+shards and 378 nodes; at 5 ms it demands 3 shards and 9. **The shard count is
+unknown.**
+
+### The honest caveat on the one that worked
+
+29.7 ms was measured on a loaded laptop with **one** predictor, not a dedicated
+server core. A real `c7i` core with AVX-512 will be faster, so **30 ms is an
+upper bound**. What the measurement establishes is not the replacement number but
+that **6 ms was not defensible** - even the fastest of five runs was 4x it.
+
+### Two things the 271.3 does not include
+
+```
+Kafka was OFF during the campaign    publishing is two serialisations and two
+                                     sends per request on the request thread,
+                                     and its CPU cost has never been measured
+Tier 2 was OFF too                   which is why embedding is costed separately
+```
+
+### The line
+
+> *"The whole capacity plan rests on one measured number - 271 rps on one pod at
+> a 69.6% hit ratio - and a set of assumptions. So I measured five of them. Four
+> were conservative, and one was wrong by five times: the 6 ms embedding cost was
+> really 30 ms, which took the fleet from 87 nodes to 158. The number I would be
+> most careful about now is the 10% distinct-prompt rate, because it is a
+> property of the customer's traffic and no amount of lab work settles it."*
+
+Strong because it reports a result that made the plan **worse** - the only kind
+that proves you were measuring rather than confirming.
+
+---
+
+## R10 — Measured vs derived vs assumed
+
+> *"Which of those numbers do you trust?"*
+
+```
+MEASURED   a run produced this number, and I can name the run
+DERIVED    arithmetic on measured numbers - traceable, only as good as its inputs
+ASSUMED    somebody picked it. Including me. Especially me.
+CHOSEN     a policy, not a guess  (0.70 utilisation, 3 pods for availability)
+```
+
+Every number in a capacity plan is exactly one of these. **The failure is never a
+wrong number - it is a mislabelled one.**
+
+### Three failures that happened on this project
+
+**1. A derived number quoted as measured.**
+
+```
+81.8%  =  0.696 MEASURED  +  0.304 x 0.40 ASSUMED
+```
+
+It appears nowhere in the repo, cannot be traced to a run, and describes a
+configuration that ships **disabled** (`tier2-enabled: false`). It was the
+opening line of the pitch in `R1` until it was corrected to 69.6%.
+
+**2. An assumed number wrong by 5x.** The 6 ms embedding cost sat for weeks with
+nothing marking it as a guess, load-bearing for 94 nodes.
+
+**3. An assumed number sizing the wrong thing entirely.**
+
+```
+"consumers: 1 vCPU each"   ->  measured 85 events/s per partition STREAM
+                           ->  the plan's 19 pods implies 4,873/s each
+                           ->  wrong by 34x, and wrong about the resource
+```
+
+The worst of the three: **the label was wrong at a deeper level than the value.**
+No amount of re-measuring vCPUs would have found it. And `B14` then found five
+more of the same shape.
+
+### The four rules
+
+**1. Write the label next to the number, always.** A number without a label gets
+promoted to "measured" by the next person who reads it - usually you, three weeks
+later.
+
+**2. A derived number inherits the weakest label in its inputs.** 488 pods is a
+measurement divided by a policy. The embedding fleet was a *guess* with a node
+count attached.
+
+**3. State the consequence, not just the number.**
+
+```
+6 ms -> 30 ms      ...drives 94 of 158 nodes
+85 events/s        ...means 3,270 partitions against 32 planned
+```
+
+A wrong assumption that drives nothing can wait. One that drives half the fleet
+cannot.
+
+**4. Test whether the conclusion survives the input being wrong.** The rule to
+keep if you could only keep one.
+
+```
+bandwidth    answers 8x longer than measured  ->  still under 3 Gbps  ->  holds
+consumers    the rate 10x too pessimistic     ->  still 5x the planned
+                                                  partitions          ->  holds
+```
+
+> **A conclusion that survives a 10x error in its input can be stated with
+> confidence. One that does not is a guess with arithmetic on top.**
+
+### The two refusals, which are the hard part
+
+**Refusing to report a measurement you do not trust** - the 115-295 ms vector
+search stayed labelled ASSUMED rather than being published as a result.
+
+**Refusing to relax an assertion until it passes:**
+
+```java
+assertThat(speedUp).isGreaterThan(1.3d);   // failed at 0.91x
+```
+
+The tempting fix is `isGreaterThan(0.5)`: green build, finding erased. The
+assertion was **removed**, and the three candidate causes plus the experiment
+that would settle it written down instead.
+
+> A benchmark that fails is reporting a finding. A benchmark that asserts a
+> number it cannot explain is worse than no benchmark.
+
+### The scoreboard
+
+```
+MEASURED      271.3 rps/pod, 0.696 hit ratio, 198 ms p50
+              29.7 ms per embedding
+              0.60 KiB per Redis entry
+              2.19 KiB per Postgres row
+              2.24 KiB per HNSW entry
+              85 events/s per consumer stream
+              96.5 ms replication delay; 1.073 s of lag trips the failover
+              180 / 194 / 4,418 bytes per Kafka message
+
+DERIVED       488 gateway pods, the bandwidth table, every tier count in B14
+
+ASSUMED       10% distinct prompt rate     <- the biggest remaining lever
+              40% Tier-2 hit rate          <- what the 81.8% was leaning on
+              ~100 ms Tier-2 lookup        <- measured, not trustworthy
+              4x peak-to-average
+              100,000 Redis ops/s per instance
+              100 MiB/s per Kafka broker
+
+CHOSEN        0.70 utilisation, 3 control-plane pods, RF=3
+```
+
+**Eight measured, up from two.** Three of the eight refuted the plan. That ratio
+is the point: **if measuring never changes anything, you were not measuring, you
+were confirming.**
+
+### The line
+
+> *"Every number is labelled measured, derived, assumed or chosen, because the
+> failure is never a wrong number - it is a number that got promoted from guess to
+> fact while nobody was looking. That happened twice here: a 6 ms embedding cost
+> that was really 30 and drove 94 nodes, and a consumer tier sized in vCPUs for a
+> workload bound by partition streams, out by 34x. The test I apply now is whether
+> the conclusion survives the input being wrong by ten times."*

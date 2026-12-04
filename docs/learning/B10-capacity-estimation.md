@@ -59,9 +59,9 @@ has no headroom for a node failure or a traffic spike.
 |---|---|---|---|---|
 | **gateway** | `m7i.4xlarge` | 16 / 64 GiB | **39 nodes** | general purpose; 488 vCPU / 12.8 allocatable |
 | **embedding** | `c7i.4xlarge` | 16 / 32 GiB | **19 nodes** | compute-optimised - pure CPU, little RAM |
-| **Redis** | `r7g.4xlarge` | 16 / 128 GiB | **8** (4+4) | memory-bound: 381 GiB / 96 usable |
+| **Redis** | `r7g.4xlarge` | 16 / 128 GiB | **8** (4+4) | **not memory-bound, see B14**: 3.304 Redis ops per request (auth GET, rate-limit Lua, Tier-1 GET, Tier-1 SET on a miss) = 305,926 ops/s -> **5 primaries**; memory needs only 2. Enabling the budget gate makes it 6.304 ops and 9 primaries |
 | **PostgreSQL** | `r7g.8xlarge` | 32 / 256 GiB | **12** (4 shards x 3) | the 439 GiB HNSW index must stay in RAM |
-| **Kafka** | `m7i.2xlarge` | 8 / 32 GiB | **9** | disk throughput: 625 MiB/s / ~100 MiB/s |
+| **Kafka** | `m7i.2xlarge` | 8 / 32 GiB | **9** | disk throughput: 625 MiB/s / ~100 MiB/s - **and this is wrong, see B14**: the 1 KiB message size was never checked. Computed: 180 B usage, 194 B audit, 4,418 B cache-write, so 72.0 MiB/s at peak and **4 brokers**, where the RF3 floor of 3 nearly binds instead of throughput |
 | **consumers** | 1 vCPU each | - | **47 pods** | metering 19, audit 19, indexer 6, control-plane 3 - **and this row is wrong, see A46**: measured at 85 events/s per partition stream, 19 pods would need to do 4,873/s each |
 
 ```
@@ -82,7 +82,9 @@ distinct prompts/day                200,000,000     (10% of traffic, ASSUMED)
 Redis   Tier 1 @ 2 KiB/entry              381 GiB
 PG      Tier 2 rows @ 4 KiB/row           763 GiB   -> 191 GiB disk per shard
 PG      HNSW index @ 2.3 KiB/entry        439 GiB   -> MUST stay in RAM
-Kafka   208 MiB/s x RF3 x 24 h retention   51 TiB
+Kafka   208 MiB/s x RF3 x 24 h retention   51 TiB   <- 12x over, see B14: it uses the PEAK
+                                                       rate for a whole day AND a 1 KiB
+                                                       message. Correct: 4.5 TiB
 ```
 
 The HNSW line is the one that picks the Postgres shape. An ANN index that spills
