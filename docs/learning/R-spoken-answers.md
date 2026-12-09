@@ -381,7 +381,7 @@ TTL is about **staleness** — an answer from last week may be wrong.
 LRU is about **memory** — the cache must never refuse a write because it is full.
 Together: entries leave either because they are old or because they are unpopular.
 
-### If Redis dies, nothing breaks
+### If Redis dies, the *cache* keeps working - but the gateway does not
 
 Every Redis call here resolves its own failure to "empty" and logs a warning:
 
@@ -395,8 +395,33 @@ Every Redis call here resolves its own failure to "empty" and logs a warning:
 
 A miss just means calling upstream. **Redis down = expensive, not broken.** This
 is called **failing open**, and it is the right choice for a cache: the cache
-exists to save money, so losing it should cost money, not availability. A write
-failure is treated the same way — the customer already has a valid answer, and
+exists to save money, so losing it should cost money, not availability.
+
+**But do not stop there, because the next question is coming.** Authentication
+also lives in Redis, and it fails the other way:
+
+```java
+// Authentication fails closed, unconditionally. Unlike the rate limiter,
+// which trades enforcement for availability, there is no acceptable
+// reading of "Redis is down so let everyone in".
+log.error("api key lookup failed, denying request: {}", error.toString());
+return Mono.empty();
+```
+
+```
+Redis down  ->  cache      miss, call upstream        degraded
+Redis down  ->  limiter    fail-open, allow           degraded
+Redis down  ->  AUTH       deny                       401 ON EVERY REQUEST
+```
+
+A total Redis outage is a **total outage of the gateway**, and that is logged as
+finding `A57`. The three components disagree on purpose - a cache that fails
+closed is useless, and an authenticator that fails open is a breach - but the
+honest sentence is *"the cache fails open, auth fails closed, so Redis is a hard
+dependency."* The fix would be a short-lived in-process copy of the key index;
+it is not written.
+
+A write failure is treated the same way — the customer already has a valid answer, and
 losing the chance to cache it is strictly better than discarding work they paid
 for.
 
@@ -406,12 +431,16 @@ Each tenant has a bucket of coins. One request spends one coin. Coins drip back
 in at a fixed rate, and the bucket has a maximum size.
 
 ```
-capacity         200 coins     the biggest burst allowed
-refillPerSecond   50 coins     the sustained rate
+capacity         100 coins     the biggest burst allowed
+refillPerSecond   20 coins     the sustained rate
 ```
 
-Idle for a while, the bucket fills to 200 and a burst of 200 is allowed. Keep
-pushing and you settle at 50 per second. Empty bucket means `429`, with
+These are the **committed dev defaults** (`gateway.rate-limit` in
+`application.yml`). Production limits would be per tenant, read from the
+`tenants` table.
+
+Idle for a while, the bucket fills to 100 and a burst of 100 is allowed. Keep
+pushing and you settle at 20 per second. Empty bucket means `429`, with
 `retryAfterMillis` saying **exactly** how long to wait — so a well-behaved client
 backs off by the right amount instead of guessing and making the overload worse.
 
@@ -564,14 +593,14 @@ Two formulas run on every call. **Refill first:**
 tokens = min(capacity, tokens + elapsedMillis * refillPerSecond / 1000)
 ```
 
-At capacity 200 and 50 coins/second:
+At capacity 100 and 20 coins/second - one coin every 50 ms:
 
 ```
-idle     20 ms  ->    1.0 coins
-idle    100 ms  ->    5.0
-idle  1,000 ms  ->   50.0
-idle  4,000 ms  ->  200.0   (full)
-idle 10,000 ms  ->  200.0   (capped - idling longer earns nothing)
+idle     50 ms  ->    1.0 coins
+idle    100 ms  ->    2.0
+idle  1,000 ms  ->   20.0
+idle  5,000 ms  ->  100.0   (full)
+idle 10,000 ms  ->  100.0   (capped - idling longer earns nothing)
 ```
 
 **Then, only if there are not enough coins:**
@@ -1288,9 +1317,20 @@ gateway          nothing to agree with         -> fire and forget
 
 ### Two honest gaps
 
-**Nothing writes outbox rows.** `control_outbox` is read by the relay and
-inserted into by exactly one place: `OutboxRelayIT`. The mechanism is built and
-tested; the control-plane does not yet use it in a real flow.
+**~~Nothing writes outbox rows.~~ CLOSED.** This was true until the
+provisioning flow was written. `TenantProvisioningRepository` now inserts the
+`control_outbox` row in the **same transaction** as the tenant and its first API
+key, and `TenantProvisioningIT` asserts the rollback property directly: a
+duplicate tenant id leaves **nothing** written, because an outbox row surviving a
+rolled-back tenant would announce a tenant that does not exist.
+
+```java
+return transactions.transactional(
+        insertTenant(tenant)
+                .then(insertKey(tenant))
+                .then(insertOutbox(tenant))
+                .then());
+```
 
 **The relay polls; Debezium would be the production answer** - reading the
 Postgres WAL has no polling latency and no `attempts` column to tune. The poller
@@ -1566,9 +1606,11 @@ to break the moment a second shard went live.
 > retention drops. Sharding is many databases with a consistent-hash ring, so
 > adding the n-th shard moves 1/n of the data instead of 80% of it. Replicas are
 > copies, and the rule there is per query: a stale read that costs money can go
-> to a replica, a stale read that returns a wrong answer cannot. The ring and the
-> zero-downtime migration are tested; sharding beyond one database is not, and I
-> would rather say that than imply it."*
+> to a replica, a stale read that returns a wrong answer cannot. All three are
+> tested against real servers - two Postgres containers for the ring, and a
+> `pg_basebackup` standby for the replica, where the failover and the return were
+> measured rather than described. What is NOT done is that metering and audit
+> still write to a single database and do not route by shard at all."*
 
 ---
 

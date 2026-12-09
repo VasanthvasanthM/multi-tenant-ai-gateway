@@ -45,6 +45,36 @@ One topic at a time. Say **next** to move on, or name a number to jump.
 
 ---
 
+## The second pass
+
+R1-R9 have now been taught twice. The second pass produced **22 follow-up
+questions**, answered in `R-followups-second-pass.md` rather than inline, because
+each goes deeper than a spoken answer should:
+
+```
+R5   m=16 measured, the 24 h TTL, shadow mode on AND off, the
+     "built/measured/not safe" sentence
+R6   the DLQ (who sends, receives, fixes), partitioning arithmetic,
+     linger.ms, max.poll.records, why the control-plane announces
+R7   150 virtual nodes MEASURED, the Redis migration state verbatim,
+     replication end to end with every command
+R8   32 bulkhead permits, 2 retries, max-in-flight 64
+R9   every tier's pod count, bandwidth, and the two meanings of "concurrency 1"
+```
+
+It also found **four stale claims in this course** and **three new defects**
+(A60, A61, A62). Both lists are at the end of that document.
+
+Still unwritten, in this pass or the first:
+
+```
+R11   Four bugs worth telling        "tell me about a hard problem"
+R12   What is still wrong with it    "what would you do differently?"
+```
+
+These are the two questions most certain to be asked, and the only ones with
+nothing written behind them.
+
 ## How to use this
 
 Each topic is a **spoken answer**, not a document — short enough to say out
