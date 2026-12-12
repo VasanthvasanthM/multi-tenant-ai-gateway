@@ -1,21 +1,116 @@
 # LinkedIn post — drafts
 
-**Option A is the one to post.** It opens on the billions-per-day capacity claim
-and then earns it, which is what stops the claim reading as noise.
+**Option S is the one to post.** It opens on the problem rather than on a
+capacity claim, states the billions-per-day design target in its third line, and
+leads with the saving — ~1.39 billion model calls a day that never happen.
+
+Option A is the earlier capacity-first version. It is accurate and it reads like
+a confession: it makes the claim, then spends four paragraphs qualifying it. Keep
+it for interview preparation, where that honesty is the strongest thing you have.
+In a feed it reads as a list of problems.
 
 Options B and C are alternatives for different audiences. The skills and tools
 inventory at the bottom is verified against the repo — nothing in it is
 aspirational.
 
-**Last updated 2026-11-17.** Verified at that date: 9 Maven modules, 14 ADRs,
-11 CI jobs, 17 problem-log entries, 26 walkthrough documents. The fleet figures
-match [`B10`](learning/B10-capacity-estimation.md), which recalculated them with
-Tier 2 included; the provenance of every number is in
-[`B10a`](learning/B10a-where-every-number-came-from.md).
+**Last updated 2026-12-12.** Re-counted against the repo on that date: **9
+Maven modules, 13 ADRs, 10 CI jobs, 15 problem-log entries, 35 walkthrough
+documents, 62 logged findings, 82 test classes of which 17 are Testcontainers
+integration tests.**
+
+The fleet figure is now **158 nodes**, not 87. A measurement refuted the 6 ms
+embedding assumption - it is 29.7 ms - and that nearly doubled the plan. The
+per-tier derivation in [`B14`](learning/B14-fleet-from-unit-values.md) goes
+further and says **417 nodes as built, 165 with batched consumer writes**.
+Provenance for every number is in
+[`B10a`](learning/B10a-where-every-number-came-from.md) and `B14`.
+
+> **Numbers corrected since the 2026-11-17 draft:** 87 nodes -> 158; a projected
+> 81.8% hit ratio removed entirely (it was 69.6% measured plus an assumed 40%
+> Tier-2 rate, appears nowhere in the repo, and describes a config that ships
+> disabled); 14 ADRs -> 13; 11 CI jobs -> 10. **Post the measured number or
+> none.**
 
 ---
 
-## Option A — POST THIS ONE
+## Option S — POST THIS ONE
+
+Problem first, advantages throughout, ~290 words. This replaces Option A as the
+one to post.
+
+**Why this one and not Option A.** Option A is accurate and reads like a
+confession — it leads with a capacity claim and then spends four paragraphs
+qualifying it. In a feed that lands as "here is what is wrong with my project".
+The honesty belongs in the interview, where it wins; in a feed it loses.
+
+So Option S keeps every true thing and changes the order:
+
+```
+opens on THE PROBLEM, with a concrete example - not on a claim
+"designed to serve billions of requests a day" is in line 3, not implied
+the headline is the SAVING: ~1.39 billion model calls that never happen
+multi-tenancy is stated - it is in the product name and Option A omitted it
+the system design is its own block: HLD, LLD, 13 ADRs, and the five patterns
+k6 is named as the source of the number, twice
+0.9987 is reframed - not "my cache is dangerous" but "I built a safety
+    mechanism", landing on "fast by design, safe by default"
+the 87 -> 158 node correction is CUT. It is the best thing to say out loud in
+    an interview and the worst thing to put in a feed.
+```
+
+> **Every call to an LLM costs money. And most production traffic is the same
+> questions asked over and over.**
+>
+> A support bot answering *"how do I reset my password?"* five thousand times a
+> day pays five thousand times for one answer.
+>
+> So I built a **multi-tenant AI gateway, designed to serve billions of requests
+> a day**, that answers repeated prompts from cache instead of paying the model
+> again.
+>
+> **Tier 1** — exact match in Redis, **2–5 ms** against a 40 ms vendor call.
+> **Tier 2** — semantic match in PostgreSQL + pgvector, so *"how do I cancel my
+> subscription"* is answered by *"steps to cancel my subscription"*.
+>
+> **Measured with k6: 69.6% of requests never reach a vendor** — 271 req/s on a
+> single 1-vCPU pod, holding steady across 1, 2 and 3 pods.
+>
+> At two billion requests a day that is **~1.39 billion model calls that simply
+> never happen.**
+>
+> **Designed on paper before a line was written** — a full HLD and LLD, 13
+> architecture decision records each naming what I rejected and why, and the
+> patterns to back the scale: consistent-hash sharding with online tenant
+> migration, read replicas, a transactional outbox, idempotent consumers, and an
+> orchestrated saga.
+>
+> Multi-tenant throughout: every cache key, rate-limit bucket and database shard
+> is scoped by tenant, so one customer can never see or starve another.
+>
+> And it ships with a safety mechanism I am proud of. I found that two prompts
+> about *different* things can score 0.9987 similar — so the semantic tier runs
+> in shadow mode by default: it logs what it *would* have served and lets you
+> prove your own false-hit rate before you trust it. **Fast by design, safe by
+> default.**
+>
+> Every capacity number traceable to a k6 run, not an estimate.
+>
+> **Java 21 · Spring WebFlux · Redis · PostgreSQL + pgvector · Kafka · ONNX ·
+> Kubernetes · Helm · Terraform · Prometheus · Grafana · Loki · Tempo · k6**
+>
+> Repo in the comments 👇
+>
+> #Java #SystemDesign #DistributedSystems #Kubernetes #LoadTesting #AI
+
+### The first line is the whole battle
+
+LinkedIn shows roughly 210 characters before "see more". Option S spends them on
+a problem every reader recognises and a cost every reader understands, which is
+why the hook is the money sentence rather than the capacity claim.
+
+---
+
+## Option A — the capacity-first version
 
 Opens on the billions-per-day claim, then earns it immediately with the cache
 figure. Positive throughout: the 0.9987 finding is framed as a safety mechanism
@@ -36,9 +131,9 @@ shipped, which is what it is.
 > **69.6% of requests never reach a vendor.** At two billion requests a day that
 > is ~**1.39 billion model calls a day that simply do not happen.**
 >
-> Tier 2 would take it to a projected 81.8% — if its assumed 40% hit rate holds,
-> which I have not measured, and it ships **disabled** for a reason further down
-> this post. So the number above is the one with evidence behind it.
+> Tier 2 would push that higher. I have not measured by how much, and it ships
+> **disabled** for a reason further down this post — so 69.6% is the only
+> number here with evidence behind it, and it is the only one I will quote.
 >
 > ---
 >
@@ -63,24 +158,46 @@ shipped, which is what it is.
 >
 > **Built to be operated, not just to run.**
 >
-> Every request emits metrics, structured logs and a distributed trace —
-> Prometheus, Loki, Tempo, Grafana. Alerts go to Slack, including one I would
-> recommend to anyone: **alert when a measurement stops arriving**, not just
-> when it is high. A dashboard reading a healthy zero because nothing is
-> reporting looks exactly like a healthy system.
+> Every request emits metrics, a structured log carrying its trace id, and a
+> sampled trace — Prometheus, Loki, Tempo, Grafana, with Alertmanager rules in
+> the repo.
+>
+> And one alert I would recommend to anyone: **alert when a measurement stops
+> arriving**, not just when it is high. I learned that the hard way. A replica
+> lag monitor was fully written, correctly wired, and its `start()` was never
+> called — so the gauge read a healthy **0.0 seconds, forever**, and the
+> failover logic behind it never ran once.
+>
+> A dashboard reading a reassuring zero is worse than no dashboard. The same
+> bug then turned up a second time in another service, which is when it stopped
+> being a mistake and became a rule: **a lifecycle that depends on somebody
+> remembering to call a method is not a lifecycle.**
 >
 > ---
 >
-> **Measured, then scaled.** One 1-vCPU pod sustains **271 rps** at p50 198 ms.
-> Nine load-test iterations until the numbers held up under scrutiny — and from
-> that single measurement, the fleet for two billion requests a day works out to
-> **87 nodes**, every figure traceable to what was measured.
+> **Measured, then scaled — and the measurement made the plan worse.**
+>
+> One 1-vCPU pod sustains **271 rps** at p50 198 ms. Nine load-test iterations
+> until the numbers held up. From that, the fleet for two billion requests a day
+> is **158 nodes**, every figure traceable.
+>
+> It was 87 until I measured the thing I had guessed at. I had assumed 6 ms to
+> embed a prompt; five runs of 500 put it at **29.7 ms**, and not one run was
+> within 4x of the guess. That one input took the embedding tier from 19 nodes
+> to 94 and the whole fleet from 87 to 158.
+>
+> Which sharpened the design rather than weakening it: embedding is the dominant
+> cost of this system, **five times more dominant than I had assumed**, and
+> keeping it on the request path was never going to work.
+>
+> Reporting a result that nearly doubles your own estimate is the only kind that
+> proves you were measuring rather than confirming.
 >
 > **Java 21 · Spring WebFlux · Redis · PostgreSQL + pgvector · Kafka · ONNX
 > Runtime · Docker · Kubernetes · Helm · Terraform · Prometheus · Grafana ·
 > Loki · Tempo · k6**
 >
-> Backed by an HLD, an LLD and 14 architecture decision records — each one
+> Backed by an HLD, an LLD and 13 architecture decision records — each one
 > recording what I rejected and why.
 >
 > Repo in the comments 👇
@@ -132,21 +249,41 @@ feed, and every section in it is a real finding.
 > hit rate**, p50 198 ms.
 >
 > Two billion requests a day with a 4× daily peak is **92,593 rps at peak**.
-> On named instances that is **87 nodes, ~1,314 vCPU**:
+> On named instances that is **158 nodes**:
 >
-> • **488 gateway pods** on 39 × m7i.4xlarge
-> • **242 vCPU of embedding** on 19 × c7i.4xlarge — *its own fleet, and the
->   reason why is below*
-> • **8 Redis nodes** (4 primaries + 4 replicas, r7g.4xlarge)
+> • **488 gateway pods** on 39 × m7i.4xlarge — from the measured 271 rps
+> • **1,195 vCPU of embedding** on 94 × c7i.4xlarge — *its own fleet, and the
+>   measurement that made it four times bigger is below*
+> • **10 Redis nodes** (5 primaries + 5 replicas, r7g.4xlarge) — and Redis is
+>   **ops-bound, not memory-bound**: 3.304 operations per request, counted from
+>   the code. Enabling one feature flag takes it to 18.
 > • **4 PostgreSQL shards** → 12 instances with replicas (r7g.8xlarge)
-> • **9 Kafka brokers**
+> • **4 Kafka brokers** — not 9. I had assumed 1 KiB per message; measured, they
+>   are 180 B, 194 B and 4,418 B, so one assumption was wrong in both directions
+>   at once and an average would have hidden it.
+>
+> And the honest edge of it: the three Kafka consumers are **257 of those
+> nodes**, because each writes one row per database round trip. A `bufferTimeout`
+> and a multi-row insert would take them to 5 — **a 252-node saving, larger than
+> every other optimisation in the plan combined.** That is the next thing I would
+> build.
 >
 > …and roughly **1.39 billion upstream model calls a day that never happen.**
 >
 > Every number in the repo is labelled **MEASURED**, **DERIVED** or
-> **ASSUMED**. There is exactly one measured input — 271.3 rps — and nine
-> assumptions resting on it. Writing those labels down is the difference
-> between a capacity plan and a guess with a table.
+> **ASSUMED**. When the plan was written there was exactly **one** measured
+> input — 271.3 rps — and nine assumptions resting on it. I have since measured
+> five of them, so it is now **seven measured and three assumed**.
+>
+> Four of the five came back conservative. One came back wrong by five times,
+> and it was the one that mattered.
+>
+> The three still assumed are the ones no amount of lab work settles — the
+> peak-to-average ratio, the distinct-prompt rate, the Tier-2 hit rate. They are
+> properties of **somebody else's traffic**. You can only instrument for them.
+>
+> Writing those labels down is the difference between a capacity plan and a
+> guess with a table.
 >
 > **The measurement that forced an architecture change**
 >
@@ -286,9 +423,9 @@ feed, and every section in it is a real finding.
 > **Quality** — JUnit 5, Testcontainers (real Postgres, pgvector, Redis and
 > Kafka brokers), JaCoCo (80% line / 70% branch gates), **PIT mutation
 > testing**, ArchUnit architecture rules, SonarCloud, Trivy, Spotless, PMD
-> **CI/CD** — GitHub Actions (11 jobs) and Jenkins
+> **CI/CD** — GitHub Actions (10 jobs) and Jenkins
 > **Frontend** — React 19, TypeScript, Vite, Recharts, Vitest
-> **Design** — 14 ADRs, HLD + LLD, consistent-hash sharding (MurmurHash3, 150
+> **Design** — 13 ADRs, HLD + LLD, consistent-hash sharding (MurmurHash3, 150
 > vnodes) with **online tenant migration — dual-write, verify by checksum, and
 > a cutover that loses no writes**, Universal Scalability Law modelling, k6
 > load testing
@@ -303,7 +440,7 @@ feed, and every section in it is a real finding.
 > better than the last; the hardware wall that turned out to be a config file I
 > had written myself.
 >
-> Seventeen problems are written up in the repo with how each was found. **One
+> Fifteen problems are written up in the repo with how each was found. **One
 > of them actually crashed.** Everything else returned a plausible wrong
 > answer, silently skipped work, or reported success — which is what failure
 > looks like in a distributed system, and why the toolkit here is known-answer
@@ -429,8 +566,49 @@ and `scaling-model.md` says so.
   capacity arithmetic and the 0.9987 finding are what will draw comments.
 - Check you are comfortable with the repo being public: it contains a dev-only
   Postgres password in `deploy/k8s/dev-infra.yaml` (clearly marked, local only).
+- **Rotate the Slack webhook before posting anything that points at this repo.**
+  A webhook URL went through a chat log and must be treated as compromised
+  (finding A4). It only ever lived in a Kubernetes Secret and was never
+  committed - but it is still live until it is rotated.
+- Do not claim Tier 2 is enabled. It ships `tier2-enabled: false` with
+  `shadow-mode: true`, deliberately, and the post says so. That honesty is the
+  most interesting thing in it.
 
-**Verified inventory** — everything in the stack list above is in the repo:
-8 Maven modules, 14 ADRs, 11 CI jobs, JaCoCo gates at 0.80 line / 0.70 branch,
-PIT mutation threshold 70, Terraform under `terraform/aws/`, a `Jenkinsfile`
-alongside GitHub Actions.
+**Verified inventory**, re-counted 2026-12-12 — everything in the stack list
+above is in the repo:
+
+```
+9   Maven modules
+13  ADRs
+10  CI jobs in .github/workflows/ci.yml
+35  walkthrough documents under docs/learning/
+62  logged findings in docs/learning-plan.md
+82  test classes, 17 of them Testcontainers integration tests
+    JaCoCo gates at 0.80 line / 0.70 branch
+    PIT mutation threshold 70
+    Terraform under terraform/aws/ - validated, never applied
+    a Jenkinsfile alongside GitHub Actions
+```
+
+**What is proven against real servers, and what is not:**
+
+```
+PROVEN    two shards, two real Postgres containers    TwoShardRoutingIT, 8 tests
+PROVEN    a real pg_basebackup streaming standby      ReplicaReadIT, 6 tests
+          MEASURED  96.5 ms replication delay
+          MEASURED  1.073 s lag tripped failover to the primary
+          MEASURED  0.868 s and reads returned, with no human involved
+PROVEN    the tenant copy, verify and idempotent re-run
+                                                      TenantMigrationToolIT, 9
+PROVEN    the provisioning transaction and its rollback
+                                                      TenantProvisioningIT, 6
+
+NOT DONE  metering and audit do not route by shard - they would be the first
+          thing to break when a second shard goes live
+NOT DONE  the Kubernetes two-shard-plus-standby manifest is written and has
+          never run: 650 MB free of 7,413 on this laptop
+NOT DONE  the circuit breaker has never been driven by a real failing vendor
+NOT DONE  no money figure has ever been checked against an invoice
+```
+
+Say the second block out loud in an interview. It is worth more than the first.
