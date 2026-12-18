@@ -2,8 +2,6 @@ package io.vasanth.gateway.auth;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.Map;
 
 import org.slf4j.Logger;
@@ -11,6 +9,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.stereotype.Component;
 
+import io.vasanth.gateway.common.auth.ApiKeys;
 import io.vasanth.gateway.common.tenant.TenantId;
 import io.vasanth.gateway.config.AuthProperties;
 import reactor.core.publisher.Mono;
@@ -42,8 +41,6 @@ public class RedisApiKeyRegistry implements ApiKeyRegistry {
 
     /** Not hash-tagged: this index is global, not tenant-scoped. */
     private static final String KEY_PREFIX = "apikey:";
-
-    private static final HexFormat HEX = HexFormat.of();
 
     private final ReactiveStringRedisTemplate redis;
 
@@ -107,13 +104,16 @@ public class RedisApiKeyRegistry implements ApiKeyRegistry {
         return found;
     }
 
-    /** SHA-256 of a key, lowercase hex. Public so the control plane can index identically. */
+    /**
+     * SHA-256 of a key, lowercase hex.
+     *
+     * <p>Delegates to {@link ApiKeys#sha256Hex(String)} rather than computing it here. The
+     * control plane writes the index this method reads, so the two must agree byte for
+     * byte - and they used to agree only by each containing the same six lines. A drift in
+     * encoding, case or algorithm would not fail a build; it would reject every key and
+     * look exactly like a configuration problem.
+     */
     public static String sha256Hex(String value) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            return HEX.formatHex(digest.digest(value.getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 is unavailable in this JRE", e);
-        }
+        return ApiKeys.sha256Hex(value);
     }
 }
