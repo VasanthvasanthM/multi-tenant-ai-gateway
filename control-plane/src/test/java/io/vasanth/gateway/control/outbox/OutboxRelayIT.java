@@ -36,7 +36,10 @@ import reactor.core.publisher.Mono;
 @SpringBootTest(properties = {
         "gateway.kafka.bootstrap-servers=localhost:1",
         // The scheduled relay is disabled so it cannot race these assertions.
-        "gateway.outbox.relay-enabled=false"
+        "gateway.outbox.relay-enabled=false",
+        // No Redis container here, and the reconcilers would spend the test
+        // retrying a connection they are designed to survive losing.
+        "gateway.control-plane.reconcile-enabled=false"
 })
 class OutboxRelayIT {
 

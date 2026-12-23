@@ -5,12 +5,14 @@ import java.util.Map;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.r2dbc.core.DatabaseClient;
 import org.springframework.stereotype.Component;
 
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import jakarta.annotation.PostConstruct;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -68,13 +70,18 @@ public class TenantQuotaPublisher {
 
     private final DatabaseClient db;
     private final ReactiveStringRedisTemplate redis;
+    private final boolean reconcileEnabled;
     private final Counter published;
     private final Counter failures;
 
     public TenantQuotaPublisher(
-            DatabaseClient db, ReactiveStringRedisTemplate redis, MeterRegistry meterRegistry) {
+            DatabaseClient db,
+            ReactiveStringRedisTemplate redis,
+            MeterRegistry meterRegistry,
+            @Value("${gateway.control-plane.reconcile-enabled:true}") boolean reconcileEnabled) {
         this.db = db;
         this.redis = redis;
+        this.reconcileEnabled = reconcileEnabled;
         this.published = Counter.builder("control_plane.quota.published")
                 .register(meterRegistry);
         // Separate, because a reconcile that stops working is invisible otherwise: the
@@ -124,8 +131,26 @@ public class TenantQuotaPublisher {
                 });
     }
 
-    /** Starts the periodic reconcile. */
+    /**
+     * Starts the periodic reconcile.
+     *
+     * <p>{@code @PostConstruct}, because nothing called this. The class was written,
+     * unit-tested and wired as a bean, and the reconcile loop never ran once - so every
+     * tenant kept the gateway's default budget and the only visible signal,
+     * {@code control_plane.quota.published}, sat at zero looking like no tenants existed.
+     * A lifecycle that depends on somebody remembering to call a method is not a
+     * lifecycle; the same defect was found in {@code ReplicaLagMonitor}, whose gauge read
+     * a healthy 0.0 forever for the same reason.
+     */
+    @PostConstruct
     public reactor.core.Disposable start() {
+        if (!reconcileEnabled) {
+            // A switch an operator can reach, not only a test: a reconcile loop that is
+            // hammering a struggling Redis during an incident needs to be stoppable
+            // without a code change.
+            log.info("quota reconcile disabled by configuration");
+            return reactor.core.Disposables.disposed();
+        }
         return Flux.interval(Duration.ZERO, RECONCILE_INTERVAL,
                         reactor.core.scheduler.Schedulers.boundedElastic())
                 .concatMap(tick -> reconcile())
